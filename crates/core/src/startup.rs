@@ -50,7 +50,6 @@ use axum::{
 };
 use chrono::Utc;
 use dotenv::dotenv;
-use rustls::crypto::ring::default_provider;
 use rustls::crypto::CryptoProvider;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -325,6 +324,15 @@ pub enum StartError {
     CryptoProviderInstallError,
 }
 
+/// The rustls provider rrelayer installs when the host has not installed one.
+/// rustls 0.23.48 deprecates the ring provider because it lacks post-quantum
+/// key exchange; rrelayer still builds on ring, so it stays until the TLS
+/// backend moves.
+#[allow(deprecated)]
+fn ring_provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Builds a full rrelayer instance without binding the HTTP API, returning a [`Relayer`]
 /// handle which can either serve the API or be driven in-process by an embedder.
 pub async fn build(project_path: &Path) -> Result<Relayer, StartError> {
@@ -357,7 +365,7 @@ pub async fn build(project_path: &Path) -> Result<Relayer, StartError> {
         // install itself fails and no provider is present afterwards — that is the
         // error master's panic ban introduced, without rejecting a host that already
         // installed one (including a race between the check and the install).
-        if CryptoProvider::install_default(default_provider()).is_err()
+        if CryptoProvider::install_default(ring_provider()).is_err()
             && CryptoProvider::get_default().is_none()
         {
             return Err(StartError::CryptoProviderInstallError);
