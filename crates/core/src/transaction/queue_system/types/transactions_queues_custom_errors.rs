@@ -98,7 +98,7 @@ pub enum AddTransactionError {
     #[error("{0}")]
     ComputeTransactionHashError(#[from] WalletError),
 
-    #[error("could not estimate gas limit - {0}")]
+    #[error("could not estimate gas limit for relayer {0} - {1}")]
     TransactionEstimateGasError(RelayerId, RpcError<TransportErrorKind>),
 
     #[error("Could not get current on chain nonce for relayer {0} - {1}")]
