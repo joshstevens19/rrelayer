@@ -557,6 +557,14 @@ impl EvmProvider {
         Ok(TransactionNonce::new(nonce))
     }
 
+    /// The chain head this provider currently serves. The reorg checks compare it
+    /// with the block a transaction was mined in before they read a missing
+    /// receipt as a reorg rather than as an endpoint that is behind, and the
+    /// confirmation check counts blocks against it.
+    pub async fn get_block_number(&self) -> Result<u64, RpcError<TransportErrorKind>> {
+        self.rpc_client().get_block_number().await
+    }
+
     /// The MINED transaction count (`latest` tag) - unlike [`Self::get_nonce_from_address`]
     /// this never counts transactions still sitting in the node's mempool, so it is the
     /// right comparison for "was this nonce consumed on chain": a broadcast-but-unmined

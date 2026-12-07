@@ -493,6 +493,123 @@ impl PostgresClient {
         Ok(())
     }
 
+    /// Puts a transaction the chain reorged out back to PENDING at its own nonce.
+    /// Every broadcast and inclusion field is cleared so the next send is treated
+    /// as a first send; the hash stays so the receipt check can still find an
+    /// earlier inclusion. The audit log records the requeue.
+    pub async fn transaction_requeued_after_reorg(
+        &mut self,
+        transaction_id: &TransactionId,
+    ) -> Result<(), PostgresError> {
+        let mut conn = self.pool.get().await?;
+        let trans = conn.transaction().await.map_err(PostgresError::PgError)?;
+
+        trans
+            .execute(
+                "
+                    UPDATE relayer.transaction
+                    SET status = $2,
+                        sent_at = NULL,
+                        mined_at = NULL,
+                        confirmed_at = NULL,
+                        block_hash = NULL,
+                        block_number = NULL,
+                        gas_limit = NULL,
+                        sent_max_priority_fee_per_gas = NULL,
+                        sent_max_fee_per_gas = NULL,
+                        gas_price = NULL,
+                        sent_with_gas = NULL,
+                        sent_with_blob_gas = NULL
+                    WHERE id = $1;
+                ",
+                &[&transaction_id, &TransactionStatus::PENDING],
+            )
+            .await?;
+
+        trans
+            .execute(
+                "
+                    INSERT INTO relayer.transaction_audit_log (
+                        id, relayer_id, \"to\", \"from\", nonce, chain_id, data, value, blobs, gas_limit,
+                        speed, status, expires_at, queued_at, sent_at, mined_at, confirmed_at,
+                        failed_at, failed_reason, hash, external_id,
+                        gas_price_ceiling, gas_price_ceiling_behavior, gas_price_ceiling_hit
+                    )
+                    SELECT
+                        id, relayer_id, \"to\", \"from\", nonce, chain_id, data, value, blobs, gas_limit,
+                        speed, $2, expires_at, queued_at, NULL, NULL, NULL,
+                        failed_at, failed_reason, hash, external_id,
+                        gas_price_ceiling, gas_price_ceiling_behavior, gas_price_ceiling_hit
+                    FROM relayer.transaction
+                    WHERE id = $1;
+                ",
+                &[&transaction_id, &TransactionStatus::PENDING],
+            )
+            .await?;
+
+        trans.commit().await?;
+
+        Ok(())
+    }
+
+    /// Marks a transaction DROPPED after a reorg when a different transaction used
+    /// its nonce on the canonical chain: the payload did not execute and cannot be
+    /// re-sent at that nonce.
+    pub async fn transaction_dropped_after_reorg(
+        &mut self,
+        transaction_id: &TransactionId,
+        reason: &str,
+    ) -> Result<(), PostgresError> {
+        let mut conn = self.pool.get().await?;
+        let trans = conn.transaction().await.map_err(PostgresError::PgError)?;
+
+        let truncated_reason = reason.chars().take(2000).collect::<String>();
+
+        trans
+            .execute(
+                "
+                    UPDATE relayer.transaction
+                    SET status = $2,
+                        mined_at = NULL,
+                        confirmed_at = NULL,
+                        block_hash = NULL,
+                        block_number = NULL,
+                        failed_at = NOW(),
+                        failed_reason = $3
+                    WHERE id = $1;
+                ",
+                &[&transaction_id, &TransactionStatus::DROPPED, &truncated_reason],
+            )
+            .await?;
+
+        trans
+            .execute(
+                "
+                    INSERT INTO relayer.transaction_audit_log (
+                        id, relayer_id, \"to\", \"from\", nonce, chain_id, data, value, blobs, gas_limit,
+                        speed, status, expires_at, queued_at, sent_at, mined_at, confirmed_at,
+                        failed_at, failed_reason, hash, sent_max_priority_fee_per_gas,
+                        sent_max_fee_per_gas, gas_price, external_id,
+                        gas_price_ceiling, gas_price_ceiling_behavior, gas_price_ceiling_hit
+                    )
+                    SELECT
+                        id, relayer_id, \"to\", \"from\", nonce, chain_id, data, value, blobs, gas_limit,
+                        speed, $2, expires_at, queued_at, sent_at, NULL, NULL,
+                        NOW(), $3, hash, sent_max_priority_fee_per_gas,
+                        sent_max_fee_per_gas, gas_price, external_id,
+                        gas_price_ceiling, gas_price_ceiling_behavior, gas_price_ceiling_hit
+                    FROM relayer.transaction
+                    WHERE id = $1;
+                ",
+                &[&transaction_id, &TransactionStatus::DROPPED, &truncated_reason],
+            )
+            .await?;
+
+        trans.commit().await?;
+
+        Ok(())
+    }
+
     pub async fn transaction_confirmed(
         &mut self,
         transaction_id: &TransactionId,

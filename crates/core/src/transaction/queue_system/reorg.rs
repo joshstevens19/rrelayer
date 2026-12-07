@@ -1,0 +1,171 @@
+//! Reorg handling for transactions the relayer already recorded as included.
+//!
+//! A transaction moves PENDING -> INMEMPOOL -> MINED -> CONFIRMED. A reorg can
+//! take its block away at any point after MINED, and nothing in the normal
+//! loops notices: the mined loop only ever looked for a receipt it expected to
+//! find, and a CONFIRMED transaction is not watched at all. The chain's nonce
+//! then sits below the relayer's, every later transaction waits in the node's
+//! queued pool behind the gap, and a restart restores the same high nonce.
+//!
+//! The rules here are pure so the queue code stays a thin orchestration layer:
+//! - CONFIRMED means the receipt is `confirmations` blocks deep by height, not
+//!   that enough wall-clock time passed since it was mined.
+//! - A missing receipt is a reorg only when the endpoint's head has reached
+//!   the block the transaction was mined in (otherwise the endpoint is behind).
+//! - When the chain's mined nonce is at or below the transaction's nonce, that
+//!   nonce is free again and the same payload goes back to the pending queue
+//!   at the same nonce. Every later nonce waits behind it, so the payload can
+//!   only execute once.
+//! - When the chain's mined nonce is above it, another transaction took the
+//!   nonce. The payload cannot be re-sent at that nonce and is never moved to
+//!   a fresh one.
+
+use std::time::Duration;
+
+use crate::transaction::types::{Transaction, TransactionStatus};
+
+/// How many blocks after a confirmation the relayer keeps checking that the
+/// chain still carries its transactions while the queue is otherwise idle.
+/// A busy queue checks for a gap whenever a broadcast waits too long.
+pub const REORG_WATCH_BLOCKS: u64 = 128;
+
+/// Why a transaction the relayer recorded as mined or confirmed has no receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingReceipt {
+    /// The endpoint's head is below the block the transaction was mined in: it
+    /// is behind, not reorged. Nothing to repair yet.
+    EndpointBehind,
+    /// The nonce is free again on the canonical chain: the block was reorged
+    /// out and nothing else used the nonce. Re-send at the same nonce.
+    ReorgedOut,
+    /// A different transaction used the nonce on the canonical chain. The
+    /// payload did not execute under the recorded hash and cannot be re-sent
+    /// at this nonce.
+    NonceConsumed,
+}
+
+/// Classifies a missing receipt for a mined or confirmed transaction.
+/// `mined_nonce` is the chain's next expected nonce at the `latest` tag and
+/// `head` the endpoint's latest block.
+pub fn classify_missing_receipt(
+    nonce: u64,
+    mined_in_block: Option<u64>,
+    mined_nonce: u64,
+    head: u64,
+) -> MissingReceipt {
+    if mined_in_block.is_some_and(|block| head < block) {
+        return MissingReceipt::EndpointBehind;
+    }
+    if mined_nonce <= nonce {
+        MissingReceipt::ReorgedOut
+    } else {
+        MissingReceipt::NonceConsumed
+    }
+}
+
+/// Whether a receipt mined in `receipt_block` is `confirmations` blocks deep at
+/// `head` (the receipt block counts as the first). Zero confirmations is
+/// satisfied by the receipt alone.
+pub fn confirmation_depth_reached(receipt_block: u64, head: u64, confirmations: u64) -> bool {
+    if confirmations == 0 {
+        return true;
+    }
+    head >= receipt_block && head - receipt_block + 1 >= confirmations
+}
+
+/// How long after a confirmation the idle reorg watch keeps running.
+pub fn reorg_watch_window(blocks_every_ms: u64) -> Duration {
+    Duration::from_millis(blocks_every_ms.max(1).saturating_mul(REORG_WATCH_BLOCKS))
+}
+
+/// The shape a reorged-out transaction takes when it goes back to the pending
+/// queue: PENDING at the same nonce with the same payload and expiry. Every
+/// broadcast and inclusion field is cleared so the send path treats it as a
+/// first send (fresh gas estimate and price). The last known hash is kept so a
+/// 'nonce too low' on the re-send can still find its own earlier inclusion.
+pub fn requeued_after_reorg(transaction: &Transaction) -> Transaction {
+    Transaction {
+        status: TransactionStatus::PENDING,
+        gas_limit: None,
+        sent_at: None,
+        mined_at: None,
+        mined_at_block_number: None,
+        confirmed_at: None,
+        sent_with_gas: None,
+        sent_with_blob_gas: None,
+        sent_with_max_fee_per_gas: None,
+        sent_with_max_priority_fee_per_gas: None,
+        ..transaction.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common_types::BlockNumber;
+    use crate::transaction::types::test_fixtures::test_transaction;
+
+    #[test]
+    fn an_endpoint_behind_the_mined_block_is_not_a_reorg() {
+        assert_eq!(classify_missing_receipt(5, Some(100), 5, 99), MissingReceipt::EndpointBehind);
+        assert_eq!(classify_missing_receipt(5, Some(100), 6, 99), MissingReceipt::EndpointBehind);
+    }
+
+    #[test]
+    fn a_free_nonce_is_reorged_out() {
+        assert_eq!(classify_missing_receipt(5, Some(100), 5, 100), MissingReceipt::ReorgedOut);
+        assert_eq!(classify_missing_receipt(5, Some(100), 3, 140), MissingReceipt::ReorgedOut);
+        // block unknown (an older row): the nonce alone decides
+        assert_eq!(classify_missing_receipt(5, None, 5, 0), MissingReceipt::ReorgedOut);
+    }
+
+    #[test]
+    fn a_used_nonce_is_consumed_by_another_transaction() {
+        assert_eq!(classify_missing_receipt(5, Some(100), 6, 120), MissingReceipt::NonceConsumed);
+        assert_eq!(classify_missing_receipt(5, None, 9, 0), MissingReceipt::NonceConsumed);
+    }
+
+    #[test]
+    fn confirmations_count_blocks_not_time() {
+        // mined in 100, nothing built on top yet
+        assert!(confirmation_depth_reached(100, 100, 1));
+        assert!(!confirmation_depth_reached(100, 100, 2));
+        assert!(!confirmation_depth_reached(100, 110, 12));
+        assert!(confirmation_depth_reached(100, 111, 12));
+        // a head below the receipt block (endpoint behind) never confirms
+        assert!(!confirmation_depth_reached(100, 99, 1));
+        assert!(confirmation_depth_reached(100, 99, 0));
+    }
+
+    #[test]
+    fn the_watch_window_is_a_block_count() {
+        assert_eq!(reorg_watch_window(250), Duration::from_millis(250 * REORG_WATCH_BLOCKS));
+        assert_eq!(reorg_watch_window(0), Duration::from_millis(REORG_WATCH_BLOCKS));
+    }
+
+    #[test]
+    fn a_requeued_transaction_keeps_its_nonce_payload_and_hash() {
+        let mut transaction = test_transaction(7, TransactionStatus::CONFIRMED);
+        transaction.mined_at = Some(chrono::Utc::now());
+        transaction.mined_at_block_number = Some(BlockNumber::new(42));
+        transaction.confirmed_at = Some(chrono::Utc::now());
+        transaction.sent_at = Some(chrono::Utc::now());
+
+        let requeued = requeued_after_reorg(&transaction);
+
+        assert_eq!(requeued.status, TransactionStatus::PENDING);
+        assert_eq!(requeued.id, transaction.id);
+        assert_eq!(requeued.nonce, transaction.nonce);
+        assert_eq!(requeued.to, transaction.to);
+        assert_eq!(requeued.value, transaction.value);
+        assert_eq!(requeued.data, transaction.data);
+        assert_eq!(requeued.expires_at, transaction.expires_at);
+        assert_eq!(requeued.known_transaction_hash, transaction.known_transaction_hash);
+        assert!(requeued.sent_at.is_none());
+        assert!(requeued.mined_at.is_none());
+        assert!(requeued.mined_at_block_number.is_none());
+        assert!(requeued.confirmed_at.is_none());
+        assert!(requeued.gas_limit.is_none());
+        assert!(requeued.sent_with_gas.is_none());
+    }
+}

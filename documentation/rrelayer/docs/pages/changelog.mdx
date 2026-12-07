@@ -24,6 +24,8 @@
 
 - fix: preserve nonce continuity when an admission is cancelled or its save fails, and restore the next nonce from queued, in-mempool, and mined transactions after restart
 
+- fix: re-send a mined or confirmed transaction at its own nonce when a reorg removes it (at runtime and at startup), so later transactions no longer wait forever behind the nonce gap, and confirm transactions by block depth instead of elapsed time
+
 - fix: a duplicate external id no longer skips the reserved nonce, a second cancel or replace of the same transaction no longer collides with the first competitor's external id, and databases that already contain duplicate external ids can boot
 
 - fix: a pending replacement with invalid blob data returns an error instead of crashing, and a failed save keeps the original queued payload

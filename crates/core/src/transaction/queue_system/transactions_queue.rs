@@ -1,8 +1,10 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
+use super::reorg::{reorg_watch_window, requeued_after_reorg};
 use super::types::{
     CompetitionResolutionResult, CompetitionType, CompetitiveTransaction, EditableTransaction,
     MoveInmempoolTransactionToMinedError, MovePendingTransactionToInmempoolError,
@@ -23,7 +25,7 @@ use crate::{
     provider::{EvmProvider, SendTransactionError},
     relayer::{Relayer, RelayerId},
     safe_proxy::SafeProxyManager,
-    shared::common_types::EvmAddress,
+    shared::common_types::{BlockNumber, EvmAddress},
     transaction::types::TransactionData,
     transaction::{
         nonce_manager::NonceManager,
@@ -43,6 +45,7 @@ use chrono::Utc;
 use tokio::sync::Mutex;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
 /// How the queue must react to a node's send/estimate error. Classification is
 /// centralised here so the pending loop, the gas-bump loop, and broadcast-hash
@@ -287,6 +290,12 @@ pub struct TransactionsQueue {
     // Kept set if an admission task panics or shutdown interrupts settlement.
     // An operator unpause cannot make an unresolved nonce safe to reuse.
     pub(super) admission_pending: bool,
+    /// When the last reorg check spent an `eth_getTransactionCount`. Throttled
+    /// to one per block time.
+    last_reorg_check: Option<Instant>,
+    /// The highest nonce confirmed recently and until when the idle queue keeps
+    /// checking the chain still carries it.
+    reorg_watch: Option<(TransactionNonce, Instant)>,
 }
 
 impl TransactionsQueue {
@@ -314,6 +323,8 @@ impl TransactionsQueue {
             gas_bump_config: setup.gas_bump_config,
             max_gas_price_multiplier: setup.max_gas_price_multiplier,
             admission_pending: false,
+            last_reorg_check: None,
+            reorg_watch: None,
         }
     }
 
@@ -835,6 +846,7 @@ impl TransactionsQueue {
                     let winner = Transaction {
                         status: winner_status,
                         mined_at: Some(Utc::now()),
+                        mined_at_block_number: receipt.block_number.map(BlockNumber::new),
                         cancelled_by_transaction_id: None,
                         ..comp_tx.original
                     };
@@ -867,6 +879,7 @@ impl TransactionsQueue {
                     let winner = Transaction {
                         status: receipt_transaction_status,
                         mined_at: Some(Utc::now()),
+                        mined_at_block_number: receipt.block_number.map(BlockNumber::new),
                         ..competitor
                     };
 
@@ -971,6 +984,93 @@ impl TransactionsQueue {
         );
     }
 
+    /// Drops a mined transaction from the mined map without confirming it: the
+    /// chain no longer carries it and the caller has settled its status.
+    pub async fn remove_mined_transaction(&mut self, id: &TransactionId) {
+        self.mined_transactions.lock().await.remove(id);
+    }
+
+    /// Replaces the mined map entry for a transaction (a reorg moved it to another
+    /// block or another of its own hashes).
+    pub async fn update_mined_transaction(&mut self, transaction: Transaction) {
+        self.mined_transactions.lock().await.insert(transaction.id, transaction);
+    }
+
+    /// Whether the reorg check may spend an `eth_getTransactionCount` now: at most
+    /// once per block time per relayer.
+    pub fn reorg_check_due(&mut self) -> bool {
+        let interval = Duration::from_millis(self.evm_provider.blocks_every.max(1));
+        match self.last_reorg_check {
+            Some(checked_at) if checked_at.elapsed() < interval => false,
+            _ => {
+                self.last_reorg_check = Some(Instant::now());
+                true
+            }
+        }
+    }
+
+    /// Keeps the idle queue checking that the chain still carries `nonce` for
+    /// [`super::reorg::REORG_WATCH_BLOCKS`] blocks after it confirmed.
+    pub fn watch_for_reorg(&mut self, nonce: TransactionNonce) {
+        let until = Instant::now() + reorg_watch_window(self.evm_provider.blocks_every);
+        let watched = match self.reorg_watch {
+            Some((watched, _)) if watched.into_inner() > nonce.into_inner() => watched,
+            _ => nonce,
+        };
+        self.reorg_watch = Some((watched, until));
+    }
+
+    /// The nonce the idle reorg watch covers, or `None` once its window closed.
+    pub fn reorg_watch_nonce(&mut self) -> Option<TransactionNonce> {
+        match self.reorg_watch {
+            Some((nonce, until)) if Instant::now() < until => Some(nonce),
+            Some(_) => {
+                self.reorg_watch = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Whether a queued or broadcast transaction of this relayer holds `nonce`: the
+    /// pending or inmempool loop owns it and the reorg repair must leave it alone.
+    pub async fn holds_nonce_in_flight(&self, nonce: &TransactionNonce) -> bool {
+        !matches!(
+            self.find_inflight_transaction_by_nonce(nonce).await,
+            InflightNonceHolder::NotFound
+        )
+    }
+
+    /// The lowest nonce currently broadcast and waiting for a receipt.
+    pub async fn inmempool_head_nonce(&self) -> Option<TransactionNonce> {
+        self.inmempool_transactions.lock().await.front().map(|comp_tx| comp_tx.original.nonce)
+    }
+
+    /// Puts a transaction the canonical chain no longer carries back into the
+    /// pending queue in nonce order, so the pending loop re-signs and re-sends it
+    /// at its own nonce. Nothing else can land at that nonce first: every later
+    /// nonce of this relayer waits behind it, so the payload executes at most
+    /// once. Returns the requeued shape.
+    pub async fn requeue_after_reorg(&mut self, transaction: &Transaction) -> Transaction {
+        let requeued = requeued_after_reorg(transaction);
+        self.mined_transactions.lock().await.remove(&transaction.id);
+        let mut pending = self.pending_transactions.lock().await;
+        let position = pending
+            .iter()
+            .position(|queued| queued.nonce.into_inner() > requeued.nonce.into_inner())
+            .unwrap_or(pending.len());
+        pending.insert(position, requeued.clone());
+        warn!(
+            "Transaction {} at nonce {} was {} but the chain no longer carries it (reorg) - re-sending it at the same nonce for relayer: {}. Pending: {}",
+            requeued.id,
+            requeued.nonce.into_inner(),
+            transaction.status,
+            self.relayer.name,
+            pending.len()
+        );
+        requeued
+    }
+
     pub fn relay_address(&self) -> EvmAddress {
         self.relayer.address
     }
@@ -1060,6 +1160,11 @@ impl TransactionsQueue {
 
     pub fn blocks_every_ms(&self) -> u64 {
         self.evm_provider.blocks_every
+    }
+
+    /// How many blocks deep a receipt must be before the transaction confirms.
+    pub fn confirmations(&self) -> u64 {
+        self.confirmations
     }
 
     pub fn in_confirmed_range(&self, elapsed: u64) -> bool {
@@ -2065,6 +2170,10 @@ impl TransactionsQueue {
         let nonce = self.evm_provider.get_mined_nonce_from_address(&self.relay_address()).await?;
 
         Ok(nonce)
+    }
+
+    pub async fn get_block_number(&self) -> Result<u64, RpcError<TransportErrorKind>> {
+        self.evm_provider.get_block_number().await
     }
 
     pub async fn get_balance(
