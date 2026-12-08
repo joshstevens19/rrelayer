@@ -5,7 +5,10 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use super::{
-    reorg::{classify_missing_receipt, requeued_after_reorg, MissingReceipt},
+    reorg::{
+        classify_missing_receipt, insert_pending_in_nonce_order, requeued_after_reorg,
+        MissingReceipt,
+    },
     transactions_queues::TransactionsQueues,
     types::TransactionRelayerSetup,
 };
@@ -357,19 +360,16 @@ async fn requeue_reorged_at_startup(
     inmempool: &VecDeque<CompetitiveTransaction>,
     mined: &mut VecDeque<Transaction>,
 ) -> Result<usize, String> {
-    let mined_nonce = provider
-        .get_mined_nonce_from_address(&relayer.address)
+    // One endpoint's head, mined nonce and receipts: endpoints in rotation can
+    // be blocks apart, and a mix of them can look like a reorg.
+    let view = provider
+        .chain_view(&relayer.address)
         .await
-        .map_err(|e| format!("could not read the mined nonce: {e}"))?;
+        .map_err(|e| format!("could not read the chain head and mined nonce: {e}"))?;
     let candidates = db
-        .get_included_transactions_from_nonce(&relayer.id, &mined_nonce)
+        .get_included_transactions_from_nonce(&relayer.id, &view.mined_nonce)
         .await
         .map_err(|e| format!("could not load included transactions: {e}"))?;
-    if candidates.is_empty() {
-        return Ok(0);
-    }
-    let head =
-        provider.get_block_number().await.map_err(|e| format!("could not read the head: {e}"))?;
 
     let mut requeued = 0;
     for candidate in candidates {
@@ -379,8 +379,8 @@ async fn requeue_reorged_at_startup(
             continue;
         }
         if let Some(hash) = candidate.known_transaction_hash {
-            let receipt = provider
-                .get_receipt(&hash)
+            let receipt = view
+                .receipt(&hash)
                 .await
                 .map_err(|e| format!("could not read receipt {hash}: {e}"))?;
             if receipt.is_some() {
@@ -390,8 +390,8 @@ async fn requeue_reorged_at_startup(
         if classify_missing_receipt(
             candidate.nonce.into_inner(),
             candidate.mined_at_block_number.map(|block| block.into_inner()),
-            mined_nonce.into_inner(),
-            head,
+            view.mined_nonce.into_inner(),
+            view.head,
         ) != MissingReceipt::ReorgedOut
         {
             continue;
@@ -400,12 +400,7 @@ async fn requeue_reorged_at_startup(
             .await
             .map_err(|e| format!("could not requeue {}: {e}", candidate.id))?;
         mined.retain(|transaction| transaction.id != candidate.id);
-        let requeued_transaction = requeued_after_reorg(&candidate);
-        let position = pending
-            .iter()
-            .position(|queued| queued.nonce.into_inner() > candidate.nonce.into_inner())
-            .unwrap_or(pending.len());
-        pending.insert(position, requeued_transaction);
+        insert_pending_in_nonce_order(pending, requeued_after_reorg(&candidate));
         warn!(
             "Transaction {} at nonce {} was {} but the chain no longer carries it (reorg) - re-sending it at the same nonce for relayer {}",
             candidate.id,

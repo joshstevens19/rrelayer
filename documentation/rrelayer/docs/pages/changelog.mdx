@@ -28,6 +28,8 @@
 
 - fix: a transaction refused because gas estimation failed now says why (the node's error), so an unfunded relayer can be told apart from other estimate failures
 
+- fix: when a send is refused with nonce too low, every hash the transaction was broadcast under is checked before it moves to a fresh nonce, so a gas-bumped or reorg re-sent transaction whose earlier broadcast mined is followed instead of being sent a second time
+
 - fix: a duplicate external id no longer skips the reserved nonce, a second cancel or replace of the same transaction no longer collides with the first competitor's external id, and databases that already contain duplicate external ids can boot
 
 - fix: a pending replacement with invalid blob data returns an error instead of crashing, and a failed save keeps the original queued payload

@@ -12,6 +12,9 @@
 //!   that enough wall-clock time passed since it was mined.
 //! - A missing receipt is a reorg only when the endpoint's head has reached
 //!   the block the transaction was mined in (otherwise the endpoint is behind).
+//!   The head, the mined nonce and the receipt are read from one endpoint, in
+//!   that order (`EvmProvider::chain_view`): endpoints in rotation can be
+//!   blocks apart, and a mix of them can describe a reorg that never happened.
 //! - When the chain's mined nonce is at or below the transaction's nonce, that
 //!   nonce is free again and the same payload goes back to the pending queue
 //!   at the same nonce. Every later nonce waits behind it, so the payload can
@@ -20,8 +23,9 @@
 //!   nonce. The payload cannot be re-sent at that nonce and is never moved to
 //!   a fresh one.
 
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
+use super::types::CompetitiveTransaction;
 use crate::transaction::types::{Transaction, TransactionStatus};
 
 /// How many blocks after a confirmation the relayer keeps checking that the
@@ -99,6 +103,36 @@ pub fn requeued_after_reorg(transaction: &Transaction) -> Transaction {
     }
 }
 
+/// Puts a requeued transaction into the pending queue in nonce order. The
+/// pending loop only ever sends the head, so the lowest nonce has to be there.
+pub fn insert_pending_in_nonce_order(
+    pending: &mut VecDeque<Transaction>,
+    transaction: Transaction,
+) {
+    let position = pending
+        .iter()
+        .position(|queued| queued.nonce.into_inner() > transaction.nonce.into_inner())
+        .unwrap_or(pending.len());
+    pending.insert(position, transaction);
+}
+
+/// Puts a broadcast transaction into the inmempool queue in nonce order. A
+/// normal send has the highest nonce and lands at the back. A reorg re-send
+/// has a nonce below everything broadcast after it and must become the head:
+/// only the head is polled for a receipt and gas bumped, and the transactions
+/// behind it cannot mine before it does.
+pub fn insert_inmempool_in_nonce_order(
+    inmempool: &mut VecDeque<CompetitiveTransaction>,
+    transaction: CompetitiveTransaction,
+) {
+    let nonce = transaction.original.nonce.into_inner();
+    let position = inmempool
+        .iter()
+        .position(|queued| queued.original.nonce.into_inner() > nonce)
+        .unwrap_or(inmempool.len());
+    inmempool.insert(position, transaction);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +175,54 @@ mod tests {
     fn the_watch_window_is_a_block_count() {
         assert_eq!(reorg_watch_window(250), Duration::from_millis(250 * REORG_WATCH_BLOCKS));
         assert_eq!(reorg_watch_window(0), Duration::from_millis(REORG_WATCH_BLOCKS));
+    }
+
+    #[test]
+    fn a_requeued_transaction_goes_ahead_of_every_later_nonce() {
+        let mut pending: VecDeque<Transaction> = [5, 6, 8]
+            .into_iter()
+            .map(|nonce| test_transaction(nonce, TransactionStatus::PENDING))
+            .collect();
+
+        insert_pending_in_nonce_order(
+            &mut pending,
+            test_transaction(7, TransactionStatus::PENDING),
+        );
+        insert_pending_in_nonce_order(
+            &mut pending,
+            test_transaction(3, TransactionStatus::PENDING),
+        );
+        insert_pending_in_nonce_order(
+            &mut pending,
+            test_transaction(9, TransactionStatus::PENDING),
+        );
+
+        let nonces: Vec<u64> = pending.iter().map(|tx| tx.nonce.into_inner()).collect();
+        assert_eq!(nonces, vec![3, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn a_resent_transaction_becomes_the_inmempool_head() {
+        let mut inmempool: VecDeque<CompetitiveTransaction> = [6, 7]
+            .into_iter()
+            .map(|nonce| {
+                CompetitiveTransaction::new(test_transaction(nonce, TransactionStatus::INMEMPOOL))
+            })
+            .collect();
+
+        // the reorg re-send of nonce 5, broadcast after 6 and 7
+        insert_inmempool_in_nonce_order(
+            &mut inmempool,
+            CompetitiveTransaction::new(test_transaction(5, TransactionStatus::INMEMPOOL)),
+        );
+        // a normal send still lands at the back
+        insert_inmempool_in_nonce_order(
+            &mut inmempool,
+            CompetitiveTransaction::new(test_transaction(8, TransactionStatus::INMEMPOOL)),
+        );
+
+        let nonces: Vec<u64> = inmempool.iter().map(|tx| tx.original.nonce.into_inner()).collect();
+        assert_eq!(nonces, vec![5, 6, 7, 8]);
     }
 
     #[test]

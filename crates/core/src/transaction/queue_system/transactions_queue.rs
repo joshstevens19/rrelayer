@@ -4,7 +4,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::reorg::{reorg_watch_window, requeued_after_reorg};
+use super::reorg::{
+    insert_inmempool_in_nonce_order, insert_pending_in_nonce_order, reorg_watch_window,
+    requeued_after_reorg,
+};
 use super::types::{
     CompetitionResolutionResult, CompetitionType, CompetitiveTransaction, EditableTransaction,
     MoveInmempoolTransactionToMinedError, MovePendingTransactionToInmempoolError,
@@ -22,7 +25,7 @@ use crate::{
     },
     network::ChainId,
     postgres::PostgresClient,
-    provider::{EvmProvider, SendTransactionError},
+    provider::{ChainView, EvmProvider, SendTransactionError},
     relayer::{Relayer, RelayerId},
     safe_proxy::SafeProxyManager,
     shared::common_types::{BlockNumber, EvmAddress},
@@ -569,7 +572,12 @@ impl TransactionsQueue {
                     sent_at: Some(Utc::now()),
                     ..transaction.clone()
                 };
-                inmempool_transactions.push_back(CompetitiveTransaction::new(updated_transaction));
+                // Nonce order, not arrival order: a reorg re-send is broadcast
+                // after higher nonces and still has to be the head.
+                insert_inmempool_in_nonce_order(
+                    &mut inmempool_transactions,
+                    CompetitiveTransaction::new(updated_transaction),
+                );
 
                 transactions.pop_front();
                 info!("Successfully moved transaction {} to inmempool for relayer: {}. Pending: {}, Inmempool: {}",
@@ -1041,9 +1049,18 @@ impl TransactionsQueue {
         )
     }
 
-    /// The lowest nonce currently broadcast and waiting for a receipt.
-    pub async fn inmempool_head_nonce(&self) -> Option<TransactionNonce> {
-        self.inmempool_transactions.lock().await.front().map(|comp_tx| comp_tx.original.nonce)
+    /// Drops the head of the inmempool queue when it is `id` and nothing competes
+    /// with it: the caller has settled its status and nothing is left to wait
+    /// for. Returns whether an entry was removed.
+    pub async fn remove_inmempool_head(&mut self, id: &TransactionId) -> bool {
+        let mut inmempool = self.inmempool_transactions.lock().await;
+        let is_head = inmempool
+            .front()
+            .is_some_and(|comp_tx| comp_tx.original.id == *id && comp_tx.competitive.is_none());
+        if is_head {
+            inmempool.pop_front();
+        }
+        is_head
     }
 
     /// Puts a transaction the canonical chain no longer carries back into the
@@ -1055,11 +1072,7 @@ impl TransactionsQueue {
         let requeued = requeued_after_reorg(transaction);
         self.mined_transactions.lock().await.remove(&transaction.id);
         let mut pending = self.pending_transactions.lock().await;
-        let position = pending
-            .iter()
-            .position(|queued| queued.nonce.into_inner() > requeued.nonce.into_inner())
-            .unwrap_or(pending.len());
-        pending.insert(position, requeued.clone());
+        insert_pending_in_nonce_order(&mut pending, requeued.clone());
         warn!(
             "Transaction {} at nonce {} was {} but the chain no longer carries it (reorg) - re-sending it at the same nonce for relayer: {}. Pending: {}",
             requeued.id,
@@ -2174,6 +2187,12 @@ impl TransactionsQueue {
 
     pub async fn get_block_number(&self) -> Result<u64, RpcError<TransportErrorKind>> {
         self.evm_provider.get_block_number().await
+    }
+
+    /// One endpoint's head, mined nonce and receipts for this relayer. Every
+    /// reorg decision reads through this so it never mixes endpoints.
+    pub async fn chain_view(&self) -> Result<ChainView, RpcError<TransportErrorKind>> {
+        self.evm_provider.chain_view(&self.relay_address()).await
     }
 
     pub async fn get_balance(

@@ -7,7 +7,7 @@ use std::{
 
 use alloy::{
     consensus::TypedTransaction,
-    network::AnyTransactionReceipt,
+    network::{AnyTransactionReceipt, ReceiptResponse},
     transports::{RpcError, TransportErrorKind},
 };
 use chrono::{DateTime, Utc};
@@ -22,6 +22,22 @@ pub enum TransactionsQueuesError {
     WalletOrProvider(#[from] WalletOrProviderError),
     #[error("Database connection error: {0}")]
     DatabaseConnection(#[from] PostgresConnectionError),
+}
+
+/// What to do with a transaction whose send was refused because its nonce is
+/// already used. See [`TransactionsQueues::decide_nonce_conflict`].
+enum NonceConflictAction {
+    /// One of the transaction's own broadcasts is on the chain: follow it.
+    Follow(TransactionHash, Box<AnyTransactionReceipt>),
+    /// A reorg re-send whose nonce another transaction used. The payload did
+    /// not execute at it and is marked dropped, never moved to a fresh nonce.
+    Drop,
+    /// Not decidable yet (a read failed, or the endpoint has not seen the nonce
+    /// used): leave everything as it is and try again.
+    Retry,
+    /// Nothing this transaction broadcast is on the chain and it was never
+    /// included: the nonce was used outside it, so it may take a fresh one.
+    Reassign,
 }
 
 use super::{
@@ -1671,63 +1687,103 @@ impl TransactionsQueues {
         ))
     }
 
-    /// A reorg re-send got 'nonce too low'. If any hash this transaction was ever
-    /// broadcast under is on the chain, that inclusion is followed. Otherwise
-    /// another transaction used the nonce: the payload did not execute at it and
-    /// is marked dropped rather than moved to a fresh nonce.
-    #[allow(clippy::result_large_err)]
-    async fn resolve_reorg_resend_nonce_conflict(
+    /// Decides what to do with a transaction whose send was refused because its
+    /// nonce is already used.
+    ///
+    /// A transaction can have been broadcast under several hashes: each gas bump
+    /// signs a new one, and so does the re-send after a reorg. Any of them can be
+    /// the one the chain carries, so all of them (from the audit log) are checked,
+    /// not only the latest. They are read from one endpoint, after that
+    /// endpoint's own mined nonce, so "none of them is on the chain" is never
+    /// concluded from an endpoint that has not seen the nonce used yet.
+    async fn decide_nonce_conflict(
         &mut self,
-        relayer_id: &RelayerId,
-        relayer_address: EvmAddress,
-        transactions_queue: &mut TransactionsQueue,
+        transactions_queue: &TransactionsQueue,
         transaction: &Transaction,
-    ) -> Result<ProcessResult<ProcessPendingStatus>, ProcessPendingTransactionError> {
-        let retry = || {
-            Ok(ProcessResult::<ProcessPendingStatus>::other(
-                ProcessPendingStatus::SendRetrying,
-                Some(&100),
-            ))
-        };
-        let hashes = match self.db.get_transaction_broadcast_hashes(&transaction.id).await {
+    ) -> NonceConflictAction {
+        let mut hashes = match self.db.get_transaction_broadcast_hashes(&transaction.id).await {
             Ok(hashes) => hashes,
             Err(db_error) => {
                 warn!(
-                    "process_single_pending: could not read the broadcast hashes of transaction {} ({}) - retrying",
+                    "nonce conflict: could not read the broadcast hashes of transaction {} ({}) - retrying before touching its nonce",
                     transaction.id, db_error
                 );
-                return retry();
+                return NonceConflictAction::Retry;
+            }
+        };
+        if let Some(known_hash) = transaction.known_transaction_hash {
+            if !hashes.contains(&known_hash) {
+                hashes.push(known_hash);
+            }
+        }
+        if hashes.is_empty() {
+            // Never broadcast, so nothing of it can be on the chain.
+            return NonceConflictAction::Reassign;
+        }
+
+        let was_included = match self.db.transaction_was_included(&transaction.id).await {
+            Ok(was_included) => was_included,
+            Err(db_error) => {
+                warn!(
+                    "nonce conflict: could not read the history of transaction {} ({}) - retrying before touching its nonce",
+                    transaction.id, db_error
+                );
+                return NonceConflictAction::Retry;
+            }
+        };
+
+        let view = match transactions_queue.chain_view().await {
+            Ok(view) => view,
+            Err(rpc_error) => {
+                warn!(
+                    "nonce conflict: could not read the chain for transaction {} ({}) - retrying before touching its nonce",
+                    transaction.id, rpc_error
+                );
+                return NonceConflictAction::Retry;
             }
         };
         for hash in hashes {
-            match transactions_queue.get_receipt(&hash).await {
-                Ok(Some(receipt)) => {
-                    info!(
-                        "process_single_pending: reorg re-send {} is already on chain as {} - following that inclusion",
-                        transaction.id, hash
-                    );
-                    return self
-                        .resolve_pending_transaction_mined(
-                            relayer_id,
-                            relayer_address,
-                            transactions_queue,
-                            transaction,
-                            hash,
-                            &receipt,
-                        )
-                        .await;
-                }
+            match view.receipt(&hash).await {
+                Ok(Some(receipt)) => return NonceConflictAction::Follow(hash, Box::new(receipt)),
                 Ok(None) => {}
                 Err(receipt_error) => {
                     warn!(
-                        "process_single_pending: could not check receipt {} of transaction {} ({}) - retrying before touching its nonce",
+                        "nonce conflict: could not check receipt {} of transaction {} ({}) - retrying before touching its nonce",
                         hash, transaction.id, receipt_error
                     );
-                    return retry();
+                    return NonceConflictAction::Retry;
                 }
             }
         }
 
+        if view.mined_nonce.into_inner() <= transaction.nonce.into_inner() {
+            // This endpoint has not seen the nonce used, so its missing receipts
+            // prove nothing about the endpoint that refused the send.
+            info!(
+                "nonce conflict: the endpoint checked for transaction {} still reports nonce {} as unused - retrying",
+                transaction.id,
+                transaction.nonce.into_inner()
+            );
+            return NonceConflictAction::Retry;
+        }
+
+        if was_included {
+            NonceConflictAction::Drop
+        } else {
+            NonceConflictAction::Reassign
+        }
+    }
+
+    /// Marks a reorg re-send still in the pending queue dropped: another
+    /// transaction used its nonce, so the payload did not execute at it and is
+    /// never moved to a fresh one.
+    #[allow(clippy::result_large_err)]
+    async fn drop_pending_after_reorg(
+        &mut self,
+        relayer_id: &RelayerId,
+        transactions_queue: &mut TransactionsQueue,
+        transaction: &Transaction,
+    ) -> Result<ProcessResult<ProcessPendingStatus>, ProcessPendingTransactionError> {
         let reason = format!(
             "reorged out and nonce {} was used by another transaction before the re-send",
             transaction.nonce.into_inner()
@@ -1743,7 +1799,10 @@ impl TransactionsQueues {
                 "process_single_pending: could not mark transaction {} dropped ({}) - retrying",
                 transaction.id, db_error
             );
-            return retry();
+            return Ok(ProcessResult::<ProcessPendingStatus>::other(
+                ProcessPendingStatus::SendRetrying,
+                Some(&100),
+            ));
         }
         transactions_queue.remove_pending_transaction_by_id(&transaction.id).await;
         self.invalidate_transaction_cache(&transaction.id).await;
@@ -1959,33 +2018,48 @@ impl TransactionsQueues {
                                         }
                                     }
 
-                                    // A transaction the chain once carried (a reorg
-                                    // re-send) must never move to a fresh nonce: one of
-                                    // its earlier broadcasts may be what used the nonce.
-                                    match self.db.transaction_was_included(&transaction.id).await {
-                                        Ok(true) => {
+                                    // The latest hash is not the only one this
+                                    // transaction was broadcast under, and a
+                                    // transaction the chain once carried (a reorg
+                                    // re-send) must never move to a fresh nonce.
+                                    match self
+                                        .decide_nonce_conflict(&transactions_queue, &transaction)
+                                        .await
+                                    {
+                                        NonceConflictAction::Follow(mined_hash, receipt) => {
+                                            info!(
+                                                "process_single_pending: transaction {} is already on chain as {} - following that inclusion instead of reassigning its nonce",
+                                                transaction.id, mined_hash
+                                            );
                                             return self
-                                                .resolve_reorg_resend_nonce_conflict(
+                                                .resolve_pending_transaction_mined(
                                                     relayer_id,
                                                     relayer_address,
+                                                    &mut transactions_queue,
+                                                    &transaction,
+                                                    mined_hash,
+                                                    &receipt,
+                                                )
+                                                .await;
+                                        }
+                                        NonceConflictAction::Drop => {
+                                            return self
+                                                .drop_pending_after_reorg(
+                                                    relayer_id,
                                                     &mut transactions_queue,
                                                     &transaction,
                                                 )
                                                 .await;
                                         }
-                                        Ok(false) => {}
-                                        Err(db_error) => {
-                                            warn!(
-                                                "process_single_pending: could not read the history of transaction {} ({}) - retrying before touching its nonce",
-                                                transaction.id, db_error
-                                            );
+                                        NonceConflictAction::Retry => {
                                             return Ok(
                                                 ProcessResult::<ProcessPendingStatus>::other(
                                                     ProcessPendingStatus::SendRetrying,
-                                                    Some(&100),
+                                                    self.relayer_block_times_ms.get(relayer_id),
                                                 ),
                                             );
                                         }
+                                        NonceConflictAction::Reassign => {}
                                     }
 
                                     if let Err(sync_error) = self
@@ -2260,7 +2334,6 @@ impl TransactionsQueues {
                                                 .repair_reorged_nonces(
                                                     relayer_id,
                                                     &mut transactions_queue,
-                                                    mined_nonce,
                                                 )
                                                 .await
                                             {
@@ -2391,6 +2464,77 @@ impl TransactionsQueues {
                                                     }
                                                 }
 
+                                                // The latest hash is not the only one this
+                                                // transaction was broadcast under: an earlier gas
+                                                // bump, or the broadcast a reorg re-send replaced,
+                                                // may be what used the nonce. A transaction the
+                                                // chain once carried never moves to a fresh nonce.
+                                                match self.decide_nonce_conflict(&transactions_queue, &transaction).await {
+                                                    NonceConflictAction::Follow(mined_hash, receipt) => {
+                                                        info!("process_single_inmempool: transaction {} is on chain under its earlier broadcast {} - following it instead of reassigning its nonce", transaction.id, mined_hash);
+                                                        let effective_gas_price = receipt.effective_gas_price;
+                                                        let followed = TransactionSentWithRelayer {
+                                                            id: transaction.id,
+                                                            hash: mined_hash,
+                                                            sent_with_gas: GasPriceResult {
+                                                                max_fee: MaxFee::new(effective_gas_price),
+                                                                max_priority_fee: MaxPriorityFee::new(effective_gas_price),
+                                                                min_wait_time_estimate: None,
+                                                                max_wait_time_estimate: None,
+                                                            },
+                                                            sent_with_blob_gas: transaction.sent_with_blob_gas.clone(),
+                                                        };
+                                                        transactions_queue.update_inmempool_transaction_gas(&followed).await;
+                                                        if let Err(db_error) = self
+                                                            .db
+                                                            .transaction_sent(
+                                                                &followed.id,
+                                                                &followed.hash,
+                                                                &followed.sent_with_gas,
+                                                                followed.sent_with_blob_gas.as_ref(),
+                                                                transactions_queue.is_legacy_transactions(),
+                                                            )
+                                                            .await
+                                                        {
+                                                            // The queue entry already points at the mined hash;
+                                                            // the receipt poll records it when it resolves.
+                                                            error!("process_single_inmempool: failed to persist the mined hash for transaction {}: {}", transaction.id, db_error);
+                                                        }
+                                                        self.invalidate_transaction_cache(&transaction.id).await;
+                                                        return Ok(ProcessResult::<ProcessInmempoolStatus>::other(
+                                                            ProcessInmempoolStatus::StillInmempool,
+                                                            Some(&100),
+                                                        ));
+                                                    }
+                                                    NonceConflictAction::Drop => {
+                                                        let reason = format!(
+                                                            "reorged out and nonce {} was used by another transaction before the re-send was mined",
+                                                            transaction.nonce.into_inner()
+                                                        );
+                                                        error!("process_single_inmempool: transaction {} {} - marking it dropped for relayer {}", transaction.id, reason, relayer_id);
+                                                        if let Err(db_error) = self.db.transaction_dropped_after_reorg(&transaction.id, &reason).await {
+                                                            warn!("process_single_inmempool: could not mark transaction {} dropped ({}) - retrying", transaction.id, db_error);
+                                                            return Ok(ProcessResult::<ProcessInmempoolStatus>::other(
+                                                                ProcessInmempoolStatus::StillInmempool,
+                                                                Some(&100),
+                                                            ));
+                                                        }
+                                                        transactions_queue.remove_inmempool_head(&transaction.id).await;
+                                                        self.invalidate_transaction_cache(&transaction.id).await;
+                                                        return Ok(ProcessResult::<ProcessInmempoolStatus>::other(
+                                                            ProcessInmempoolStatus::DroppedAfterReorg,
+                                                            Some(&100),
+                                                        ));
+                                                    }
+                                                    NonceConflictAction::Retry => {
+                                                        return Ok(ProcessResult::<ProcessInmempoolStatus>::other(
+                                                            ProcessInmempoolStatus::StillInmempool,
+                                                            self.relayer_block_times_ms.get(relayer_id),
+                                                        ));
+                                                    }
+                                                    NonceConflictAction::Reassign => {}
+                                                }
+
                                                 if let Err(sync_error) = self.recover_nonce_synchronization(relayer_id, &mut transactions_queue).await {
                                                     error!("Failed to recover nonce synchronization for relayer {}: {}", relayer_id, sync_error);
                                                     return Err(ProcessInmempoolTransactionError::SendTransactionError(
@@ -2511,29 +2655,26 @@ impl TransactionsQueues {
         }
     }
 
-    /// Re-sends every transaction this relayer recorded as MINED or CONFIRMED at or
-    /// above `mined_nonce` (the chain's next nonce at the `latest` tag) that the
-    /// chain no longer carries. A candidate whose receipt is still there, or whose
-    /// block the endpoint has not reached yet, is left alone. Returns how many
-    /// transactions went back to the pending queue.
+    /// Re-sends every transaction this relayer recorded as MINED or CONFIRMED that
+    /// the chain no longer carries. The callers only pass on a hint (a mined nonce
+    /// below what the relayer expects); the decision is made here from one
+    /// endpoint's view: candidates sit at or above that endpoint's mined nonce,
+    /// and one whose receipt it still has, or whose block it has not reached, is
+    /// left alone. Returns how many transactions went back to the pending queue.
     async fn repair_reorged_nonces(
         &mut self,
         relayer_id: &RelayerId,
         transactions_queue: &mut TransactionsQueue,
-        mined_nonce: TransactionNonce,
     ) -> Result<usize, String> {
+        let view = transactions_queue
+            .chain_view()
+            .await
+            .map_err(|e| format!("could not read the chain head and mined nonce: {e}"))?;
         let candidates = self
             .db
-            .get_included_transactions_from_nonce(relayer_id, &mined_nonce)
+            .get_included_transactions_from_nonce(relayer_id, &view.mined_nonce)
             .await
             .map_err(|e| format!("could not load included transactions: {e}"))?;
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-        let head = transactions_queue
-            .get_block_number()
-            .await
-            .map_err(|e| format!("could not read the chain head: {e}"))?;
 
         let mut requeued = 0;
         for candidate in candidates {
@@ -2541,8 +2682,8 @@ impl TransactionsQueues {
                 continue;
             }
             if let Some(hash) = candidate.known_transaction_hash {
-                let receipt = transactions_queue
-                    .get_receipt(&hash)
+                let receipt = view
+                    .receipt(&hash)
                     .await
                     .map_err(|e| format!("could not read receipt {hash}: {e}"))?;
                 if receipt.is_some() {
@@ -2552,8 +2693,8 @@ impl TransactionsQueues {
             match classify_missing_receipt(
                 candidate.nonce.into_inner(),
                 candidate.mined_at_block_number.map(|block| block.into_inner()),
-                mined_nonce.into_inner(),
-                head,
+                view.mined_nonce.into_inner(),
+                view.head,
             ) {
                 MissingReceipt::ReorgedOut => {
                     self.db
@@ -2578,6 +2719,10 @@ impl TransactionsQueues {
     /// payload again at that nonce. A nonce another transaction used is checked
     /// against every hash this transaction was broadcast under before it is
     /// marked dropped: the payload is never moved to a fresh nonce.
+    ///
+    /// The receipt that came back empty may have been read from an endpoint a few
+    /// blocks behind the others, so everything is read again from one endpoint
+    /// (head, then mined nonce, then receipts) before anything is changed.
     #[allow(clippy::result_large_err)]
     async fn resolve_missing_mined_receipt(
         &mut self,
@@ -2602,15 +2747,23 @@ impl TransactionsQueues {
                 e,
             )
         };
-        let mined_nonce = transactions_queue.get_mined_nonce().await.map_err(check_error)?;
-        let head = transactions_queue.get_block_number().await.map_err(check_error)?;
         let block_time = self.relayer_block_times_ms.get(relayer_id).copied();
+        let view = transactions_queue.chain_view().await.map_err(check_error)?;
+        if let Some(known_hash) = transaction.known_transaction_hash {
+            if view.receipt(&known_hash).await.map_err(check_error)?.is_some() {
+                // Only the first endpoint was behind. The next pass confirms it.
+                return Ok(ProcessResult::<ProcessMinedStatus>::other(
+                    ProcessMinedStatus::NotConfirmedYet,
+                    block_time.as_ref(),
+                ));
+            }
+        }
 
         match classify_missing_receipt(
             transaction.nonce.into_inner(),
             transaction.mined_at_block_number.map(|block| block.into_inner()),
-            mined_nonce.into_inner(),
-            head,
+            view.mined_nonce.into_inner(),
+            view.head,
         ) {
             MissingReceipt::EndpointBehind => Ok(ProcessResult::<ProcessMinedStatus>::other(
                 ProcessMinedStatus::NotConfirmedYet,
@@ -2638,9 +2791,7 @@ impl TransactionsQueues {
                     if Some(hash) == transaction.known_transaction_hash {
                         continue;
                     }
-                    if let Some(receipt) =
-                        transactions_queue.get_receipt(&hash).await.map_err(check_error)?
-                    {
+                    if let Some(receipt) = view.receipt(&hash).await.map_err(check_error)? {
                         // An earlier broadcast of the same payload is the one the
                         // canonical chain carries.
                         let remined = Transaction {
@@ -2804,6 +2955,45 @@ impl TransactionsQueues {
             }
         }
 
+        // Only a successful receipt puts a transaction in the mined map, so a
+        // reverted one here means a reorg carried the transaction into a block
+        // where it no longer succeeds. It used its nonce and did not execute.
+        if !receipt.status() {
+            let reason = "Failed onchain after a reorg moved it to another block";
+            warn!(
+                "Transaction {} was mined successfully, then a reorg re-included it and it reverted - marking it failed for relayer {}",
+                transaction.id, relayer_id
+            );
+            self.db.update_transaction_failed(&transaction.id, reason).await.map_err(|e| {
+                ProcessMinedTransactionError::ReorgNotSavedToDatabase(
+                    *relayer_id,
+                    relayer_address,
+                    transaction.clone(),
+                    e,
+                )
+            })?;
+            transactions_queue.remove_mined_transaction(&transaction.id).await;
+            self.invalidate_transaction_cache(&transaction.id).await;
+
+            if let Some(webhook_manager) = &self.webhook_manager {
+                let webhook_manager = webhook_manager.clone();
+                let failed_transaction = Transaction {
+                    status: TransactionStatus::FAILED,
+                    failed_reason: Some(reason.to_string()),
+                    ..transaction
+                };
+                tokio::spawn(async move {
+                    let webhook_manager = webhook_manager.lock().await;
+                    webhook_manager.on_transaction_failed(&failed_transaction).await;
+                });
+            }
+
+            return Ok(ProcessResult::<ProcessMinedStatus>::other(
+                ProcessMinedStatus::FailedAfterReorg,
+                Some(&100),
+            ));
+        }
+
         self.db.transaction_confirmed(&transaction.id).await.map_err(|e| {
             ProcessMinedTransactionError::TransactionConfirmedNotSaveToDatabase(
                 *relayer_id,
@@ -2867,9 +3057,7 @@ impl TransactionsQueues {
         let Some(_guard) = enter_critical_operation() else {
             return;
         };
-        if let Err(e) =
-            self.repair_reorged_nonces(relayer_id, transactions_queue, mined_nonce).await
-        {
+        if let Err(e) = self.repair_reorged_nonces(relayer_id, transactions_queue).await {
             warn!("reorg watch: repair failed for relayer {}: {}", relayer_id, e);
         }
     }

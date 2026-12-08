@@ -65,6 +65,10 @@ pub enum ProcessInmempoolStatus {
     NoInmempoolTransactions,
     GasIncreased,
     NonceSynchronized,
+    /// A broadcast reorg re-send hit 'nonce too low' and none of its own hashes
+    /// is on the chain: another transaction used the nonce, so it was marked
+    /// dropped instead of moving to a fresh nonce.
+    DroppedAfterReorg,
 }
 
 impl ProcessResultSuccess for ProcessInmempoolStatus {
@@ -83,6 +87,8 @@ pub enum ProcessMinedStatus {
     RequeuedAfterReorg,
     /// The receipt disappeared and another transaction used the nonce.
     DroppedAfterReorg,
+    /// A reorg carried the transaction into another block where it reverted.
+    FailedAfterReorg,
 }
 
 impl ProcessResultSuccess for ProcessMinedStatus {
