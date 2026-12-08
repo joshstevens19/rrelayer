@@ -205,6 +205,29 @@ impl TestRunner {
         Ok(())
     }
 
+    /// Sends one JSON-RPC request straight to anvil and returns its `result`.
+    pub async fn anvil_request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let anvil_url = format!("http://127.0.0.1:{}", self.config.anvil_port);
+        let request =
+            serde_json::json!({"jsonrpc": "2.0", "method": method, "params": params, "id": 9989});
+
+        let response = reqwest::Client::new()
+            .post(&anvil_url)
+            .header("Content-Type", "application/json")
+            .json(&request)
+            .send()
+            .await
+            .with_context(|| format!("Failed to call {method}"))?;
+        let body: serde_json::Value = response.json().await?;
+        anyhow::ensure!(body.get("error").is_none(), "{} failed: {:?}", method, body["error"]);
+
+        Ok(body["result"].clone())
+    }
+
     /// Overwrite an account's balance directly via anvil_setBalance (no mining needed),
     /// used to simulate a relayer running out of funds between admission and send.
     pub async fn set_relayer_balance(
