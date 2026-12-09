@@ -91,10 +91,12 @@ impl PostgresClient {
         Ok(PagingResult::new(results, paging_context.next(result_count), paging_context.previous()))
     }
 
-    /// Every MINED or CONFIRMED transaction of a relayer at or above `nonce`,
-    /// lowest nonce first. With `nonce` set to the chain's mined count these are
-    /// the transactions the relayer recorded as included that the canonical
-    /// chain does not carry: the reorg repair's candidates.
+    /// Every transaction of a relayer at or above `nonce` that was recorded in a
+    /// block, lowest nonce first: MINED and CONFIRMED ones, and FAILED or EXPIRED
+    /// ones that used their nonce on chain (a revert, or a no-op that closed the
+    /// transaction out), which carry the block they were included in. With
+    /// `nonce` set to the chain's mined count these are the transactions the
+    /// canonical chain does not carry: the reorg repair's candidates.
     pub async fn get_included_transactions_from_nonce(
         &self,
         id: &RelayerId,
@@ -107,10 +109,20 @@ impl PostgresClient {
                     FROM relayer.transaction
                     WHERE relayer_id = $1
                     AND nonce >= $2
-                    AND (status = $3 OR status = $4)
+                    AND (
+                        status = $3 OR status = $4
+                        OR ((status = $5 OR status = $6) AND block_number IS NOT NULL)
+                    )
                     ORDER BY nonce ASC;
                 ",
-                &[id, nonce, &TransactionStatus::MINED, &TransactionStatus::CONFIRMED],
+                &[
+                    id,
+                    nonce,
+                    &TransactionStatus::MINED,
+                    &TransactionStatus::CONFIRMED,
+                    &TransactionStatus::FAILED,
+                    &TransactionStatus::EXPIRED,
+                ],
             )
             .await?;
 

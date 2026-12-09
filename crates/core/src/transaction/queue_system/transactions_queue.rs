@@ -240,7 +240,10 @@ fn replace_pending_transaction_payload_in_queue(
 /// the original payload's gas price ceiling no longer applies - the reserved nonce is
 /// consumed at market price - while `gas_price_ceiling_hit` is kept so callers can
 /// still see the ceiling bound the original payload.
-fn convert_transaction_to_noop(transaction: &mut Transaction, relayer_address: EvmAddress) {
+pub(super) fn convert_transaction_to_noop(
+    transaction: &mut Transaction,
+    relayer_address: EvmAddress,
+) {
     transaction.to = relayer_address;
     transaction.value = TransactionValue::zero();
     transaction.data = TransactionData::empty();

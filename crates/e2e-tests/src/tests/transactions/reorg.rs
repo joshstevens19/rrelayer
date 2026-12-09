@@ -6,6 +6,7 @@ use rrelayer_core::transaction::api::{RelayTransactionRequest, TransactionSpeed}
 use rrelayer_core::transaction::types::{
     Transaction, TransactionData, TransactionId, TransactionStatus,
 };
+use std::str::FromStr;
 use std::time::Duration;
 use tracing::info;
 
@@ -14,8 +15,11 @@ impl TestRunner {
     /// own nonce, and it must execute exactly once. Without that the chain's nonce
     /// stays below the relayer's and every later transaction waits behind the gap.
     ///
-    /// Two reorgs are covered: one while the queue is idle, and one with a later
-    /// transaction already broadcast and waiting behind the gap.
+    /// Three reorgs are covered: one while the queue is idle, one with a later
+    /// transaction already broadcast and waiting behind the gap, and one that
+    /// removes a transaction which reverted on chain. That one used its nonce
+    /// too, so the nonce is filled again, but the payload must not get a second
+    /// run: the caller was already told it failed.
     ///
     /// run single with:
     /// RRELAYER_PROVIDERS="raw" make run-test-debug TEST=transaction_reorg_resends_at_same_nonce
@@ -127,8 +131,132 @@ impl TestRunner {
             "Each of the three transfers must land exactly once"
         );
 
+        // 3. reorg of a transaction that reverted on chain
+        // The recipient again: the config allowlists it for the first relayer of a
+        // run. It carries no value this time, so the balance check still counts
+        // only the transfers.
+        let revert_target = recipient;
+        let snapshot = self.anvil_snapshot().await?;
+        let reverting = relayer
+            .transaction()
+            .send(
+                &RelayTransactionRequest {
+                    to: revert_target,
+                    value: U256::ZERO.into(),
+                    data: TransactionData::from_str("0xdeadbeef")
+                        .map_err(|e| anyhow::anyhow!("Invalid calldata: {e}"))?,
+                    speed: Some(TransactionSpeed::FAST),
+                    external_id: Some("test-reorg-reverted".to_string()),
+                    blobs: None,
+                    gas_price_ceiling: None,
+                    expires_in_seconds: None,
+                },
+                None,
+            )
+            .await
+            .context("Failed to queue the reverting transaction")?;
+        // The target has no code while the relayer estimates and broadcasts, and
+        // reverts every call by the time the transaction is mined.
+        self.wait_for_status(&reverting.id, TransactionStatus::INMEMPOOL, false)
+            .await
+            .context("The reverting transaction was not broadcast")?;
+        self.anvil_set_code(&revert_target, "0x60006000fd").await?;
+        if let Err(error) =
+            self.wait_for_status(&reverting.id, TransactionStatus::FAILED, true).await
+        {
+            // Later tests pay this account; do not leave it reverting.
+            self.anvil_set_code(&revert_target, "0x").await?;
+            return Err(error.context("The reverting transaction did not fail on chain"));
+        }
+        anyhow::ensure!(
+            self.anvil_mined_nonce(&relayer_address).await? == start_nonce + 4,
+            "Test setup broken: the reverted transaction did not use its nonce"
+        );
+
+        self.anvil_revert(&snapshot).await?;
+        anyhow::ensure!(
+            self.anvil_mined_nonce(&relayer_address).await? == start_nonce + 3,
+            "Test setup broken: the reorg did not remove the reverted transaction"
+        );
+
+        // Takes the next nonce and can only land once the gap below it is filled.
+        let fourth = relayer
+            .transaction()
+            .send(&request("test-reorg-behind-reverted"), None)
+            .await
+            .context("Failed to queue the fourth transaction")?;
+        let settled = self
+            .wait_until_confirmed_on_chain(&relayer_address, start_nonce + 5, &[fourth.id])
+            .await
+            .context("The queue did not recover from the reorg of a reverted transaction")?;
+        anyhow::ensure!(
+            settled[0].nonce.into_inner() == start_nonce + 4,
+            "The transaction behind the reverted one landed at nonce {} instead of {}",
+            settled[0].nonce.into_inner(),
+            start_nonce + 4
+        );
+
+        // The target has no code again after the reorg, so the payload would
+        // succeed if it were sent a second time. It must stay failed, with its
+        // nonce used by a no-op.
+        let reverted = self
+            .relayer_client
+            .get_transaction(&reverting.id)
+            .await
+            .context("Could not get the reverted transaction")?;
+        anyhow::ensure!(
+            reverted.status == TransactionStatus::FAILED,
+            "The reverted transaction ended as {} after the reorg instead of staying FAILED",
+            reverted.status
+        );
+        anyhow::ensure!(
+            reverted.nonce.into_inner() == start_nonce + 3,
+            "The reverted transaction moved to nonce {} instead of staying at {}",
+            reverted.nonce.into_inner(),
+            start_nonce + 3
+        );
+        anyhow::ensure!(
+            reverted.to == relayer_address,
+            "The reverted transaction's nonce was filled by a call to {} instead of a no-op",
+            reverted.to
+        );
+        anyhow::ensure!(
+            self.anvil_balance(&recipient).await? == start_balance + value * U256::from(4),
+            "Each of the four transfers must land exactly once"
+        );
+
         info!("[SUCCESS] Reorged-out transactions were re-sent at their own nonce, exactly once");
         Ok(())
+    }
+
+    /// Polls until the transaction reaches `wanted`, mining a block between polls
+    /// when `mine` is set.
+    async fn wait_for_status(
+        &self,
+        transaction_id: &TransactionId,
+        wanted: TransactionStatus,
+        mine: bool,
+    ) -> anyhow::Result<()> {
+        let timeout = Duration::from_secs(self.config.test_timeout_seconds);
+        let start = tokio::time::Instant::now();
+
+        loop {
+            let status = self.relayer_client.get_transaction_status(transaction_id).await?.status;
+            if status == wanted {
+                return Ok(());
+            }
+            anyhow::ensure!(
+                start.elapsed() <= timeout,
+                "Timed out waiting for transaction {} to be {} (it is {})",
+                transaction_id,
+                wanted,
+                status
+            );
+            if mine {
+                self.mine_and_wait().await?;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// Mines blocks until the relayer's mined nonce is `mined_nonce` and every
@@ -198,6 +326,12 @@ impl TestRunner {
         let reverted = self.anvil_request("evm_revert", serde_json::json!([snapshot])).await?;
         anyhow::ensure!(reverted == serde_json::json!(true), "evm_revert returned {reverted}");
         info!("[REORG] Reverted the chain to snapshot {}", snapshot);
+        Ok(())
+    }
+
+    async fn anvil_set_code(&self, address: &EvmAddress, code: &str) -> anyhow::Result<()> {
+        self.anvil_request("anvil_setCode", serde_json::json!([address.into_address(), code]))
+            .await?;
         Ok(())
     }
 

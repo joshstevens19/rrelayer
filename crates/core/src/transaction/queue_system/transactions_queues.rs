@@ -41,7 +41,10 @@ enum NonceConflictAction {
 }
 
 use super::{
-    reorg::{classify_missing_receipt, confirmation_depth_reached, MissingReceipt},
+    reorg::{
+        classify_missing_receipt, confirmation_depth_reached, refills_nonce_with_noop,
+        within_one_reorg, MissingReceipt,
+    },
     start::spawn_processing_tasks_for_relayer,
     transactions_queue::{
         classify_send_error, InflightNonceHolder, SendErrorClass, TransactionsQueue,
@@ -2257,6 +2260,12 @@ impl TransactionsQueues {
                                 }
                                 TransactionStatus::EXPIRED => {
                                     self.db.transaction_expired(&competition_result.winner.id).await.map_err(|e| ProcessInmempoolTransactionError::CouldNotUpdateTransactionStatusInTheDatabase(*relayer_id, relayer_address, competition_result.winner.clone(), TransactionStatus::EXPIRED, e))?;
+                                    self.record_nonce_used_onchain(
+                                        &mut transactions_queue,
+                                        &competition_result.winner,
+                                        &receipt,
+                                    )
+                                    .await;
                                     self.invalidate_transaction_cache(
                                         &competition_result.winner.id,
                                     )
@@ -2287,6 +2296,12 @@ impl TransactionsQueues {
                                     self.db
                                         .update_transaction_failed(&competition_result.winner.id, &failed_reason)
                                         .await.map_err(|e| ProcessInmempoolTransactionError::CouldNotUpdateTransactionStatusInTheDatabase(*relayer_id, relayer_address, competition_result.winner.clone(), TransactionStatus::FAILED, e))?;
+                                    self.record_nonce_used_onchain(
+                                        &mut transactions_queue,
+                                        &competition_result.winner,
+                                        &receipt,
+                                    )
+                                    .await;
                                     self.invalidate_transaction_cache(
                                         &competition_result.winner.id,
                                     )
@@ -2655,7 +2670,34 @@ impl TransactionsQueues {
         }
     }
 
-    /// Re-sends every transaction this relayer recorded as MINED or CONFIRMED that
+    /// A FAILED or EXPIRED transaction that used its nonce on chain leaves the
+    /// same gap as a successful one when its block is reorged out. Keeps the block
+    /// it was included in, which is what makes it a candidate for the reorg
+    /// repair, and starts the idle watch for its nonce.
+    ///
+    /// The status is already saved when this runs. A failure to save the block
+    /// only costs this one transaction its reorg cover, so it is logged and the
+    /// transaction stays settled.
+    async fn record_nonce_used_onchain(
+        &mut self,
+        transactions_queue: &mut TransactionsQueue,
+        transaction: &Transaction,
+        receipt: &AnyTransactionReceipt,
+    ) {
+        if let Err(e) = self.db.transaction_record_inclusion_block(&transaction.id, receipt).await {
+            error!(
+                "Could not save the block transaction {} used nonce {} in - a reorg of that block will not be repaired for it: {}",
+                transaction.id,
+                transaction.nonce.into_inner(),
+                e
+            );
+            return;
+        }
+        transactions_queue.watch_for_reorg(transaction.nonce);
+    }
+
+    /// Re-sends every transaction this relayer recorded as included (MINED or
+    /// CONFIRMED, or FAILED or EXPIRED after using its nonce on chain) that
     /// the chain no longer carries. The callers only pass on a hint (a mined nonce
     /// below what the relayer expects); the decision is made here from one
     /// endpoint's view: candidates sit at or above that endpoint's mined nonce,
@@ -2675,6 +2717,21 @@ impl TransactionsQueues {
             .get_included_transactions_from_nonce(relayer_id, &view.mined_nonce)
             .await
             .map_err(|e| format!("could not load included transactions: {e}"))?;
+
+        if !within_one_reorg(
+            candidates.iter().filter_map(|candidate| {
+                candidate.mined_at_block_number.map(|block| block.into_inner())
+            }),
+            transactions_queue.blocks_every_ms(),
+        ) {
+            error!(
+                "Relayer {} has {} transactions recorded as included from nonce {} that the chain does not carry, across more blocks than one reorg removes. The chain was reset or the rpc endpoint serves a different chain - nothing is re-sent",
+                relayer_id,
+                candidates.len(),
+                view.mined_nonce.into_inner()
+            );
+            return Ok(0);
+        }
 
         let mut requeued = 0;
         for candidate in candidates {
@@ -2698,7 +2755,10 @@ impl TransactionsQueues {
             ) {
                 MissingReceipt::ReorgedOut => {
                     self.db
-                        .transaction_requeued_after_reorg(&candidate.id)
+                        .transaction_requeued_after_reorg(
+                            &candidate.id,
+                            refills_nonce_with_noop(candidate.status),
+                        )
                         .await
                         .map_err(|e| format!("could not requeue {}: {e}", candidate.id))?;
                     transactions_queue.requeue_after_reorg(&candidate).await;
@@ -2771,7 +2831,10 @@ impl TransactionsQueues {
             )),
             MissingReceipt::ReorgedOut => {
                 self.db
-                    .transaction_requeued_after_reorg(&transaction.id)
+                    .transaction_requeued_after_reorg(
+                        &transaction.id,
+                        refills_nonce_with_noop(transaction.status),
+                    )
                     .await
                     .map_err(db_error)?;
                 transactions_queue.requeue_after_reorg(transaction).await;
@@ -2973,6 +3036,9 @@ impl TransactionsQueues {
                 )
             })?;
             transactions_queue.remove_mined_transaction(&transaction.id).await;
+            // The block it reverted in is already recorded, and can be reorged
+            // out like any other.
+            transactions_queue.watch_for_reorg(transaction.nonce);
             self.invalidate_transaction_cache(&transaction.id).await;
 
             if let Some(webhook_manager) = &self.webhook_manager {

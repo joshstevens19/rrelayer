@@ -30,6 +30,12 @@
 
 - fix: when a send is refused with nonce too low, every hash the transaction was broadcast under is checked before it moves to a fresh nonce, so a gas-bumped or reorg re-sent transaction whose earlier broadcast mined is followed instead of being sent a second time
 
+- fix: a transaction that reverted on chain, or was closed out or expired as a no-op, and is then removed by a reorg has its nonce filled again with a no-op and keeps its status, instead of leaving a nonce gap that holds every later transaction
+
+- fix: reorg recovery re-sends nothing when the transactions missing from the chain span more than 12 hours of blocks (a chain reset, or an rpc endpoint on another chain), instead of sending the relayer's history again
+
+- fix: startup retries the check for transactions a reorg removed and stops with an error when the chain cannot be read, instead of starting with a nonce gap it did not look for
+
 - fix: a duplicate external id no longer skips the reserved nonce, a second cancel or replace of the same transaction no longer collides with the first competitor's external id, and databases that already contain duplicate external ids can boot
 
 - fix: a pending replacement with invalid blob data returns an error instead of crashing, and a failed save keeps the original queued payload

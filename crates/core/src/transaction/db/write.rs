@@ -493,16 +493,72 @@ impl PostgresClient {
         Ok(())
     }
 
+    /// Records the block a FAILED or EXPIRED transaction used its nonce in (a
+    /// revert, or the no-op that closed it out). The reorg repair needs it to
+    /// tell such a transaction from one that never reached the chain, and to
+    /// know when that block is gone.
+    pub async fn transaction_record_inclusion_block(
+        &mut self,
+        transaction_id: &TransactionId,
+        transaction_receipt: &AnyTransactionReceipt,
+    ) -> Result<(), PostgresError> {
+        let block_hash = transaction_receipt.block_hash.map(BlockHash::new);
+        let block_number = transaction_receipt.block_number.map(BlockNumber::new);
+
+        self.execute(
+            "
+                UPDATE relayer.transaction
+                SET block_hash = $2,
+                    block_number = $3
+                WHERE id = $1;
+            ",
+            &[&transaction_id, &block_hash, &block_number],
+        )
+        .await?;
+
+        Ok(())
+    }
+
     /// Puts a transaction the chain reorged out back to PENDING at its own nonce.
     /// Every broadcast and inclusion field is cleared so the next send is treated
     /// as a first send; the hash stays so the receipt check can still find an
     /// earlier inclusion. The audit log records the requeue.
+    ///
+    /// `fill_with_noop` is for a transaction that was FAILED or EXPIRED: its
+    /// nonce has to be used again but its payload must not run, so the row
+    /// becomes the same-nonce no-op in the same database transaction. The failure
+    /// reason and expiry stay, so the no-op resolves to the status it had.
     pub async fn transaction_requeued_after_reorg(
         &mut self,
         transaction_id: &TransactionId,
+        fill_with_noop: bool,
     ) -> Result<(), PostgresError> {
         let mut conn = self.pool.get().await?;
         let trans = conn.transaction().await.map_err(PostgresError::PgError)?;
+
+        if fill_with_noop {
+            trans
+                .execute(
+                    "
+                        UPDATE relayer.transaction
+                        SET \"to\" = \"from\",
+                            value = $2,
+                            data = $3,
+                            blobs = NULL,
+                            speed = $4,
+                            gas_price_ceiling = NULL,
+                            gas_price_ceiling_behavior = NULL
+                        WHERE id = $1;
+                    ",
+                    &[
+                        &transaction_id,
+                        &TransactionValue::zero(),
+                        &TransactionData::empty(),
+                        &TransactionSpeed::FAST,
+                    ],
+                )
+                .await?;
+        }
 
         trans
             .execute(
