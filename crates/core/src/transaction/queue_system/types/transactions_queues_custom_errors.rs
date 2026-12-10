@@ -98,7 +98,7 @@ pub enum AddTransactionError {
     #[error("{0}")]
     ComputeTransactionHashError(#[from] WalletError),
 
-    #[error("could not estimate gas limit - {0}")]
+    #[error("could not estimate gas limit for relayer {0} - {1}")]
     TransactionEstimateGasError(RelayerId, RpcError<TransportErrorKind>),
 
     #[error("Could not get current on chain nonce for relayer {0} - {1}")]
@@ -294,6 +294,16 @@ pub enum ProcessMinedTransactionError {
         "Could not read transaction receipt relayer id {0} / address {1} - tx - {2} error - {3}"
     )]
     CouldNotGetTransactionReceipt(RelayerId, EvmAddress, Transaction, RpcError<TransportErrorKind>),
+
+    #[error(
+        "Could not read the chain nonce or head to check a missing receipt for relayer id {0} / address {1} - tx - {2} error - {3}"
+    )]
+    CouldNotCheckReorg(RelayerId, EvmAddress, Transaction, RpcError<TransportErrorKind>),
+
+    #[error(
+        "Reorged transaction could not be saved to the database for relayer id {0} / address {1}: tx {2} - error {3}"
+    )]
+    ReorgNotSavedToDatabase(RelayerId, EvmAddress, Transaction, PostgresError),
 }
 
 #[derive(Error, Debug)]

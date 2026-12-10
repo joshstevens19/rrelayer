@@ -4,7 +4,14 @@ use thiserror::Error;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use super::{transactions_queues::TransactionsQueues, types::TransactionRelayerSetup};
+use super::{
+    reorg::{
+        classify_missing_receipt, insert_pending_in_nonce_order, refills_nonce_with_noop,
+        requeued_after_reorg, within_one_reorg, MissingReceipt,
+    },
+    transactions_queues::TransactionsQueues,
+    types::TransactionRelayerSetup,
+};
 use crate::transaction::queue_system::types::{
     CompetitionType, CompetitiveTransaction, ProcessInmempoolTransactionError,
     ProcessMinedTransactionError, ProcessPendingTransactionError,
@@ -339,6 +346,95 @@ async fn repopulate_competitive_transaction_queue(
     Ok(competitive_queue)
 }
 
+/// How many times the startup reorg check is tried before startup fails.
+const STARTUP_REORG_CHECK_ATTEMPTS: u32 = 3;
+
+/// Puts back into the pending queue every transaction the relayer recorded as
+/// included (MINED or CONFIRMED, or FAILED or EXPIRED after using its nonce on
+/// chain) that the chain no longer carries: a reorg that happened while the
+/// process was down, or after its in-process watch ended. Without
+/// this the restored nonce stays above the chain's and every later transaction
+/// waits behind the gap. A transaction whose receipt is still there, or whose
+/// block the endpoint has not reached, is left as it is.
+async fn requeue_reorged_at_startup(
+    db: &mut PostgresClient,
+    provider: &EvmProvider,
+    relayer: &Relayer,
+    pending: &mut VecDeque<Transaction>,
+    inmempool: &VecDeque<CompetitiveTransaction>,
+    mined: &mut VecDeque<Transaction>,
+) -> Result<usize, String> {
+    // One endpoint's head, mined nonce and receipts: endpoints in rotation can
+    // be blocks apart, and a mix of them can look like a reorg.
+    let view = provider
+        .chain_view(&relayer.address)
+        .await
+        .map_err(|e| format!("could not read the chain head and mined nonce: {e}"))?;
+    let candidates = db
+        .get_included_transactions_from_nonce(&relayer.id, &view.mined_nonce)
+        .await
+        .map_err(|e| format!("could not load included transactions: {e}"))?;
+
+    if !within_one_reorg(
+        candidates.iter().filter_map(|candidate| {
+            candidate.mined_at_block_number.map(|block| block.into_inner())
+        }),
+        provider.blocks_every,
+    ) {
+        error!(
+            "Relayer {} has {} transactions recorded as included from nonce {} that the chain does not carry, across more blocks than one reorg removes. The chain was reset or the rpc endpoint serves a different chain - nothing is re-sent",
+            relayer.id,
+            candidates.len(),
+            view.mined_nonce.into_inner()
+        );
+        return Ok(0);
+    }
+
+    let mut requeued = 0;
+    for candidate in candidates {
+        let held = pending.iter().any(|queued| queued.nonce == candidate.nonce)
+            || inmempool.iter().any(|comp_tx| comp_tx.original.nonce == candidate.nonce);
+        if held {
+            continue;
+        }
+        if let Some(hash) = candidate.known_transaction_hash {
+            let receipt = view
+                .receipt(&hash)
+                .await
+                .map_err(|e| format!("could not read receipt {hash}: {e}"))?;
+            if receipt.is_some() {
+                continue;
+            }
+        }
+        if classify_missing_receipt(
+            candidate.nonce.into_inner(),
+            candidate.mined_at_block_number.map(|block| block.into_inner()),
+            view.mined_nonce.into_inner(),
+            view.head,
+        ) != MissingReceipt::ReorgedOut
+        {
+            continue;
+        }
+        db.transaction_requeued_after_reorg(
+            &candidate.id,
+            refills_nonce_with_noop(candidate.status),
+        )
+        .await
+        .map_err(|e| format!("could not requeue {}: {e}", candidate.id))?;
+        mined.retain(|transaction| transaction.id != candidate.id);
+        insert_pending_in_nonce_order(pending, requeued_after_reorg(&candidate));
+        warn!(
+            "Transaction {} at nonce {} was {} but the chain no longer carries it (reorg) - re-sending it at the same nonce for relayer {}",
+            candidate.id,
+            candidate.nonce.into_inner(),
+            candidate.status,
+            relayer.id
+        );
+        requeued += 1;
+    }
+    Ok(requeued)
+}
+
 /// Loads all relayers from the database.
 async fn load_relayers(db: &PostgresClient) -> Result<Vec<Relayer>, PostgresError> {
     let mut relayers: Vec<Relayer> = Vec::new();
@@ -485,6 +581,9 @@ pub enum StartTransactionsQueuesError {
 
     #[error("Failed to import private keys as relayers: {0}")]
     PrivateKeyImportError(#[from] crate::relayer::CreateRelayerError),
+
+    #[error("Could not check relayer {0} for transactions a reorg removed: {1}")]
+    CouldNotCheckReorgedTransactions(RelayerId, String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,7 +597,7 @@ pub async fn startup_transactions_queues(
     network_configs: Arc<Vec<crate::yaml::NetworkSetupConfig>>,
     global_signing_provider: Option<Arc<crate::yaml::SigningProvider>>,
 ) -> Result<Arc<Mutex<TransactionsQueues>>, StartTransactionsQueuesError> {
-    let postgres = PostgresClient::new()
+    let mut postgres = PostgresClient::new()
         .await
         .map_err(StartTransactionsQueuesError::DatabaseConnectionError)?;
 
@@ -539,9 +638,53 @@ pub async fn startup_transactions_queues(
 
                 let relayer_id = relayer.id;
 
-                let mined_transactions =
+                let mut mined_transactions =
                     repopulate_transaction_queue(&postgres, &relayer_id, &TransactionStatus::MINED)
                         .await?;
+                let mut pending_transactions = repopulate_transaction_queue(
+                    &postgres,
+                    &relayer_id,
+                    &TransactionStatus::PENDING,
+                )
+                .await?;
+                let inmempool_transactions =
+                    repopulate_competitive_transaction_queue(&postgres, &relayer_id).await?;
+
+                // A reorg the process slept through is only found here once its
+                // watch window has passed: the queue would start with its nonce
+                // above the chain's and nothing would move. So a check that cannot
+                // be made is retried, then stops startup, the same as a nonce that
+                // cannot be read.
+                let mut attempt = 1;
+                loop {
+                    match requeue_reorged_at_startup(
+                        &mut postgres,
+                        &evm_provider,
+                        &relayer,
+                        &mut pending_transactions,
+                        &inmempool_transactions,
+                        &mut mined_transactions,
+                    )
+                    .await
+                    {
+                        Ok(_) => break,
+                        Err(error) if attempt < STARTUP_REORG_CHECK_ATTEMPTS => {
+                            warn!(
+                                "Could not check relayer {} for reorged transactions at startup (attempt {} of {}): {}",
+                                relayer_id, attempt, STARTUP_REORG_CHECK_ATTEMPTS, error
+                            );
+                            attempt += 1;
+                            sleep_ms(&1000).await;
+                        }
+                        Err(error) => {
+                            return Err(
+                                StartTransactionsQueuesError::CouldNotCheckReorgedTransactions(
+                                    relayer_id, error,
+                                ),
+                            );
+                        }
+                    }
+                }
 
                 let network_config =
                     network_configs.iter().find(|config| config.chain_id == relayer.chain_id);
@@ -556,13 +699,8 @@ pub async fn startup_transactions_queues(
                 transaction_relayer_setups.push(TransactionRelayerSetup::new(
                     relayer,
                     evm_provider,
-                    repopulate_transaction_queue(
-                        &postgres,
-                        &relayer_id,
-                        &TransactionStatus::PENDING,
-                    )
-                    .await?,
-                    repopulate_competitive_transaction_queue(&postgres, &relayer_id).await?,
+                    pending_transactions,
+                    inmempool_transactions,
                     mined_transactions
                         .into_iter()
                         .map(|transaction| (transaction.id, transaction))

@@ -57,6 +57,29 @@ pub type RelayerProvider = Box<dyn Provider<AnyNetwork> + Send + Sync>;
 
 const BLOCK_GAS_LIMIT_CACHE_TTL: Duration = Duration::from_secs(600);
 
+/// One endpoint's view of the chain for an address. The head is read first, the
+/// mined nonce second and receipts last, all from the same endpoint, so a
+/// receipt that is missing was missing on a chain that had already reached
+/// `head` and reported `mined_nonce`. An endpoint that is only behind then shows
+/// a head below the block in question instead of looking like a reorg.
+pub struct ChainView {
+    client: Arc<RelayerProvider>,
+    /// The endpoint's latest block.
+    pub head: u64,
+    /// The address's next nonce at the `latest` tag (mempool contents excluded).
+    pub mined_nonce: TransactionNonce,
+}
+
+impl ChainView {
+    /// The receipt for `transaction_hash` as the pinned endpoint sees it.
+    pub async fn receipt(
+        &self,
+        transaction_hash: &TransactionHash,
+    ) -> Result<Option<AnyTransactionReceipt>, RpcError<TransportErrorKind>> {
+        self.client.get_transaction_receipt(transaction_hash.into_alloy_hash()).await
+    }
+}
+
 #[derive(Clone)]
 struct BlockGasLimitCache {
     gas_limit: GasLimit,
@@ -555,6 +578,35 @@ impl EvmProvider {
             .await?;
 
         Ok(TransactionNonce::new(nonce))
+    }
+
+    /// The chain head this provider currently serves. The confirmation check
+    /// counts blocks against it. A decision that also depends on a nonce or on a
+    /// missing receipt must use [`Self::chain_view`] instead, so every read comes
+    /// from the same endpoint.
+    pub async fn get_block_number(&self) -> Result<u64, RpcError<TransportErrorKind>> {
+        self.rpc_client().get_block_number().await
+    }
+
+    /// Pins one endpoint and reads its head and `address`'s mined nonce from it.
+    /// Receipts are then read through the returned [`ChainView`].
+    ///
+    /// Endpoints in rotation can be blocks apart (up to the lag tolerance), so a
+    /// head from one, a nonce from another and a missing receipt from a third
+    /// can describe a reorg that never happened. The reorg checks decide from
+    /// one endpoint's view only.
+    pub async fn chain_view(
+        &self,
+        address: &EvmAddress,
+    ) -> Result<ChainView, RpcError<TransportErrorKind>> {
+        let client = self.rpc_client();
+        let head = client.get_block_number().await?;
+        let mined_nonce = client
+            .get_transaction_count(address.into_address())
+            .block_id(BlockId::Number(BlockNumberOrTag::Latest))
+            .await?;
+
+        Ok(ChainView { client, head, mined_nonce: TransactionNonce::new(mined_nonce) })
     }
 
     /// The MINED transaction count (`latest` tag) - unlike [`Self::get_nonce_from_address`]

@@ -8,6 +8,7 @@ mod get;
 mod list;
 mod nonce_management;
 mod nonce_stuck;
+mod reorg;
 mod replace;
 mod send_blob;
 mod send_contract_interaction;
@@ -166,6 +167,11 @@ impl TestModule for TransactionTests {
                 "transaction_validation_balance_edge_cases",
                 "Transaction validation - balance edge cases",
                 |runner| Box::pin(runner.transaction_validation_balance_edge_cases()),
+            ),
+            TestDefinition::new(
+                "transaction_reorg_resends_at_same_nonce",
+                "A reorged-out confirmed transaction is re-sent at its own nonce",
+                |runner| Box::pin(runner.transaction_reorg_resends_at_same_nonce()),
             ),
             TestDefinition::new(
                 "send_random_fails",

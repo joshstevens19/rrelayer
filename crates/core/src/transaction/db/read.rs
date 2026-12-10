@@ -3,7 +3,9 @@ use crate::{
     postgres::{PostgresClient, PostgresError},
     relayer::RelayerId,
     shared::common_types::{PagingContext, PagingResult},
-    transaction::types::{Transaction, TransactionHash, TransactionId, TransactionStatus},
+    transaction::types::{
+        Transaction, TransactionHash, TransactionId, TransactionNonce, TransactionStatus,
+    },
 };
 
 impl PostgresClient {
@@ -87,6 +89,88 @@ impl PostgresClient {
         let result_count = results.len();
 
         Ok(PagingResult::new(results, paging_context.next(result_count), paging_context.previous()))
+    }
+
+    /// Every transaction of a relayer at or above `nonce` that was recorded in a
+    /// block, lowest nonce first: MINED and CONFIRMED ones, and FAILED or EXPIRED
+    /// ones that used their nonce on chain (a revert, or a no-op that closed the
+    /// transaction out), which carry the block they were included in. With
+    /// `nonce` set to the chain's mined count these are the transactions the
+    /// canonical chain does not carry: the reorg repair's candidates.
+    pub async fn get_included_transactions_from_nonce(
+        &self,
+        id: &RelayerId,
+        nonce: &TransactionNonce,
+    ) -> Result<Vec<Transaction>, PostgresError> {
+        let rows = self
+            .query(
+                "
+                    SELECT *
+                    FROM relayer.transaction
+                    WHERE relayer_id = $1
+                    AND nonce >= $2
+                    AND (
+                        status = $3 OR status = $4
+                        OR ((status = $5 OR status = $6) AND block_number IS NOT NULL)
+                    )
+                    ORDER BY nonce ASC;
+                ",
+                &[
+                    id,
+                    nonce,
+                    &TransactionStatus::MINED,
+                    &TransactionStatus::CONFIRMED,
+                    &TransactionStatus::FAILED,
+                    &TransactionStatus::EXPIRED,
+                ],
+            )
+            .await?;
+
+        Ok(rows.iter().map(build_transaction_from_transaction_view).collect())
+    }
+
+    /// Whether the audit log shows the transaction was ever recorded as MINED or
+    /// CONFIRMED. A PENDING transaction with that history is a reorg re-send and
+    /// must never be moved to a fresh nonce.
+    pub async fn transaction_was_included(
+        &self,
+        id: &TransactionId,
+    ) -> Result<bool, PostgresError> {
+        let row = self
+            .query_one_or_none(
+                "
+                    SELECT 1
+                    FROM relayer.transaction_audit_log
+                    WHERE id = $1
+                    AND (status = $2 OR status = $3)
+                    LIMIT 1;
+                ",
+                &[id, &TransactionStatus::MINED, &TransactionStatus::CONFIRMED],
+            )
+            .await?;
+
+        Ok(row.is_some())
+    }
+
+    /// Every hash this transaction was broadcast or mined under (gas bumps sign
+    /// new hashes), from the audit log.
+    pub async fn get_transaction_broadcast_hashes(
+        &self,
+        id: &TransactionId,
+    ) -> Result<Vec<TransactionHash>, PostgresError> {
+        let rows = self
+            .query(
+                "
+                    SELECT DISTINCT hash
+                    FROM relayer.transaction_audit_log
+                    WHERE id = $1
+                    AND hash IS NOT NULL;
+                ",
+                &[id],
+            )
+            .await?;
+
+        Ok(rows.iter().map(|row| row.get::<_, TransactionHash>("hash")).collect())
     }
 
     pub async fn get_transactions_by_status_for_relayer(

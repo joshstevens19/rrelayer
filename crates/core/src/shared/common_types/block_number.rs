@@ -15,6 +15,10 @@ impl BlockNumber {
     pub fn new(number: u64) -> Self {
         BlockNumber(number)
     }
+
+    pub fn into_inner(self) -> u64 {
+        self.0
+    }
 }
 
 impl Hash for BlockNumber {

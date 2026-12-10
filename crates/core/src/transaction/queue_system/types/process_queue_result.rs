@@ -46,6 +46,10 @@ pub enum ProcessPendingStatus {
     /// its reserved nonce and is re-checked every block until the market drops below
     /// the ceiling or the transaction expires through the normal no-op machinery.
     GasPriceCeilingReached,
+    /// A reorg re-send hit 'nonce too low' and none of its own hashes is on the
+    /// chain: another transaction used the nonce, so it was marked dropped
+    /// instead of moving to a fresh nonce.
+    DroppedAfterReorg,
 }
 
 impl ProcessResultSuccess for ProcessPendingStatus {
@@ -61,6 +65,10 @@ pub enum ProcessInmempoolStatus {
     NoInmempoolTransactions,
     GasIncreased,
     NonceSynchronized,
+    /// A broadcast reorg re-send hit 'nonce too low' and none of its own hashes
+    /// is on the chain: another transaction used the nonce, so it was marked
+    /// dropped instead of moving to a fresh nonce.
+    DroppedAfterReorg,
 }
 
 impl ProcessResultSuccess for ProcessInmempoolStatus {
@@ -74,6 +82,13 @@ pub enum ProcessMinedStatus {
     Success,
     NotConfirmedYet,
     NoMinedTransactions,
+    /// The receipt disappeared and the nonce is free again: the transaction went
+    /// back to the pending queue to be re-sent at the same nonce.
+    RequeuedAfterReorg,
+    /// The receipt disappeared and another transaction used the nonce.
+    DroppedAfterReorg,
+    /// A reorg carried the transaction into another block where it reverted.
+    FailedAfterReorg,
 }
 
 impl ProcessResultSuccess for ProcessMinedStatus {
