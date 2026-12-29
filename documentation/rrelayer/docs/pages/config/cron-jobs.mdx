@@ -43,7 +43,7 @@ cron_jobs: // [!code focus]
 
 ## Relayers
 
-`relayers` is required. Set it to `'*'` to choose any non-paused relayer on the configured `network`, or set it to a single relayer address or list of relayer addresses to restrict which relayers can be used. Relayers that are not allowed to send the transaction because of network [permissions](/config/networks/permissions) are skipped automatically.
+`relayers` is required. Set it to `'*'` to choose any non-paused relayer on the configured `network`, or set it to a single relayer address or list of relayer addresses to restrict which relayers can be used. Relayers that are not allowed to send the transaction because of network [permissions](/config/networks/permissions) are skipped automatically. If no relayer can be used, the error log lists why each one was skipped.
 
 ```yaml [rrelayer.yaml]
 cron_jobs:
