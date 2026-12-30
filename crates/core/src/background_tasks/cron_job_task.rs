@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt::{Display, Formatter},
+    sync::Arc,
+    time::Duration,
+};
 
 use alloy::{
     dyn_abi::{DynSolType, JsonAbiExt},
@@ -13,16 +17,17 @@ use tracing::{error, info};
 use crate::{
     postgres::{PostgresClient, PostgresError},
     relayer::Relayer,
+    shared::common_types::EvmAddress,
     shutdown::subscribe_to_shutdown,
     transaction::{
         queue_system::{TransactionToSend, TransactionsQueues},
         types::{TransactionData, TransactionValue},
     },
-    yaml::{
-        parse_cron_job_interval, AllOrOneOrManyAddresses, CronJobConfig, CronJobTransactionConfig,
-        SetupConfig,
-    },
+    yaml::{parse_cron_job_interval, CronJobConfig, CronJobTransactionConfig, SetupConfig},
 };
+
+/// Caps how many skipped relayers are named in one log line.
+const MAX_LOGGED_SKIPPED_RELAYERS: usize = 10;
 
 impl PostgresClient {
     async fn get_cron_job_last_ran_at(
@@ -269,28 +274,101 @@ async fn select_cron_job_relayer(
         .map(|top_up| top_up.from.relayer.address)
         .collect();
 
-    let mut available_relayers: Vec<_> = relayers
-        .into_iter()
-        .filter(|relayer| !relayer.paused)
-        .filter(|relayer| !internal_only_relayers.contains(&relayer.address))
-        .filter(|relayer| match &cron_job.relayers {
-            AllOrOneOrManyAddresses::All => true,
-            relayers => relayers.contains(&relayer.address),
-        })
-        .filter(|relayer| {
-            validate_cron_job_transaction_permissions(config, cron_job, relayer).is_ok()
-        })
-        .collect();
+    let mut available_relayers = Vec::new();
+    let mut skipped_relayers = Vec::new();
+    for relayer in relayers {
+        match cron_job_relayer_skip_reason(config, cron_job, &internal_only_relayers, &relayer) {
+            None => available_relayers.push(relayer),
+            Some(reason) => skipped_relayers.push((relayer.address, reason)),
+        }
+    }
 
     let mut rng = rand::thread_rng();
     available_relayers.shuffle(&mut rng);
 
-    available_relayers.into_iter().next().ok_or_else(|| {
-        format!(
-            "no available relayers found for network {} matching cron job relayers filter and permissions",
-            cron_job.network
-        )
-    })
+    available_relayers
+        .into_iter()
+        .next()
+        .ok_or_else(|| no_available_relayers_message(&cron_job.network, &skipped_relayers))
+}
+
+#[derive(Debug, PartialEq)]
+enum RelayerSkipReason {
+    NotInCronJobRelayers,
+    Paused,
+    InternalOnly,
+    Permission(String),
+}
+
+impl Display for RelayerSkipReason {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RelayerSkipReason::NotInCronJobRelayers => {
+                write!(f, "relayer is not in the cron job relayers")
+            }
+            RelayerSkipReason::Paused => write!(f, "relayer is paused"),
+            RelayerSkipReason::InternalOnly => {
+                write!(f, "relayer can only be used internally for automatic top up")
+            }
+            RelayerSkipReason::Permission(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+/// Returns why the relayer cannot be used for the cron job, `None` if it can be.
+fn cron_job_relayer_skip_reason(
+    config: &SetupConfig,
+    cron_job: &CronJobConfig,
+    internal_only_relayers: &[EvmAddress],
+    relayer: &Relayer,
+) -> Option<RelayerSkipReason> {
+    if !cron_job.relayers.contains(&relayer.address) {
+        return Some(RelayerSkipReason::NotInCronJobRelayers);
+    }
+
+    if relayer.paused {
+        return Some(RelayerSkipReason::Paused);
+    }
+
+    if internal_only_relayers.contains(&relayer.address) {
+        return Some(RelayerSkipReason::InternalOnly);
+    }
+
+    validate_cron_job_transaction_permissions(config, cron_job, relayer)
+        .err()
+        .map(RelayerSkipReason::Permission)
+}
+
+/// Relayers the cron job never asked for are only counted, so they do not bury
+/// the reasons for the ones it did.
+fn no_available_relayers_message(
+    network: &str,
+    skipped_relayers: &[(EvmAddress, RelayerSkipReason)],
+) -> String {
+    if skipped_relayers.is_empty() {
+        return format!("no available relayers found, network {network} has no relayers");
+    }
+
+    let (not_requested, requested): (Vec<_>, Vec<_>) = skipped_relayers
+        .iter()
+        .partition(|(_, reason)| *reason == RelayerSkipReason::NotInCronJobRelayers);
+
+    let mut details: Vec<String> = requested
+        .iter()
+        .take(MAX_LOGGED_SKIPPED_RELAYERS)
+        .map(|(address, reason)| format!("{address}: {reason}"))
+        .collect();
+
+    let not_logged = requested.len().saturating_sub(MAX_LOGGED_SKIPPED_RELAYERS);
+    if not_logged > 0 {
+        details.push(format!("{not_logged} more skipped"));
+    }
+
+    if !not_requested.is_empty() {
+        details.push(format!("{} not in the cron job relayers", not_requested.len()));
+    }
+
+    format!("no available relayers found for network {network} ({})", details.join("; "))
 }
 
 fn validate_cron_job_transaction_permissions(
@@ -414,6 +492,7 @@ fn encode_contract_call(function: &str, args: &[String]) -> Result<TransactionDa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{network::ChainId, relayer::RelayerId};
 
     #[test]
     fn builds_transaction_from_raw_data() {
@@ -445,5 +524,130 @@ mod tests {
             data.hex(),
             "a9059cbb00000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000064"
         );
+    }
+
+    const RELAYER: &str = "0x0000000000000000000000000000000000000003";
+
+    fn cron_config(relayers: &str, permissions: &str) -> (SetupConfig, CronJobConfig) {
+        let yaml = format!(
+            r#"
+name: cron-project
+networks:
+  - name: local
+    chain_id: 31337
+    provider_urls: [http://localhost:8545]
+    permissions: {permissions}
+api_config:
+  port: 8000
+  authentication_username: user
+  authentication_password: pass
+cron_jobs:
+  - name: heartbeat
+    network: local
+    relayers: '{relayers}'
+    schedule:
+      every: 5m
+    transaction:
+      to: '0x0000000000000000000000000000000000000001'
+      value: '1'
+      data: '0x'
+"#
+        );
+        let config: SetupConfig = serde_yaml::from_str(&yaml).unwrap();
+        let cron_job = config.cron_jobs.as_ref().unwrap()[0].clone();
+        (config, cron_job)
+    }
+
+    fn relayer(paused: bool) -> Relayer {
+        Relayer {
+            id: RelayerId::new(),
+            name: "relayer".to_string(),
+            chain_id: ChainId::new(31337),
+            cloned_from_chain_id: None,
+            address: RELAYER.parse().unwrap(),
+            wallet_index: 0,
+            max_gas_price: None,
+            paused,
+            eip_1559_enabled: true,
+            created_at: Utc::now(),
+            is_private_key: false,
+        }
+    }
+
+    fn permission_skip_reason(permission: &str) -> Option<String> {
+        let (config, cron_job) = cron_config("*", &format!("[{{ relayers: '*', {permission} }}]"));
+        cron_job_relayer_skip_reason(&config, &cron_job, &[], &relayer(false))
+            .map(|reason| reason.to_string())
+    }
+
+    #[test]
+    fn reports_which_permission_skipped_a_relayer() {
+        assert_eq!(
+            permission_skip_reason("disable_transactions: true").unwrap(),
+            "relayer has transactions disabled"
+        );
+        assert_eq!(
+            permission_skip_reason("disable_native_transfer: true").unwrap(),
+            "relayer has native transfers disabled"
+        );
+        assert_eq!(
+            permission_skip_reason("allowlist: ['0x0000000000000000000000000000000000000002']")
+                .unwrap(),
+            "relayer is not allowed to send transactions to 0x0000000000000000000000000000000000000001"
+        );
+        assert_eq!(
+            permission_skip_reason("allowlist: ['0x0000000000000000000000000000000000000001']"),
+            None
+        );
+    }
+
+    #[test]
+    fn reports_non_permission_skip_reasons() {
+        let (config, cron_job) = cron_config("*", "[]");
+        let reason = |internal_only: &[EvmAddress], paused| {
+            cron_job_relayer_skip_reason(&config, &cron_job, internal_only, &relayer(paused))
+        };
+
+        assert_eq!(reason(&[], false), None);
+        assert_eq!(reason(&[], true), Some(RelayerSkipReason::Paused));
+        assert_eq!(
+            reason(&[RELAYER.parse().unwrap()], false),
+            Some(RelayerSkipReason::InternalOnly)
+        );
+
+        let (config, cron_job) = cron_config("0x0000000000000000000000000000000000000004", "[]");
+        assert_eq!(
+            cron_job_relayer_skip_reason(&config, &cron_job, &[], &relayer(true)),
+            Some(RelayerSkipReason::NotInCronJobRelayers)
+        );
+    }
+
+    #[test]
+    fn no_available_relayers_message_names_reasons_and_is_capped() {
+        let address: EvmAddress = RELAYER.parse().unwrap();
+
+        assert_eq!(
+            no_available_relayers_message("local", &[]),
+            "no available relayers found, network local has no relayers"
+        );
+        assert_eq!(
+            no_available_relayers_message(
+                "local",
+                &[
+                    (address, RelayerSkipReason::NotInCronJobRelayers),
+                    (address, RelayerSkipReason::Paused),
+                ]
+            ),
+            format!(
+                "no available relayers found for network local ({RELAYER}: relayer is paused; 1 not in the cron job relayers)"
+            )
+        );
+
+        let skipped: Vec<_> = (0..MAX_LOGGED_SKIPPED_RELAYERS + 2)
+            .map(|_| (address, RelayerSkipReason::Paused))
+            .collect();
+        let message = no_available_relayers_message("local", &skipped);
+        assert_eq!(message.matches(RELAYER).count(), MAX_LOGGED_SKIPPED_RELAYERS);
+        assert!(message.ends_with("; 2 more skipped)"));
     }
 }
