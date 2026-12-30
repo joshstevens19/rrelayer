@@ -2,6 +2,7 @@ use crate::wallet::WalletError;
 use crate::yaml::GcpSecretManagerProviderConfig;
 use google_secretmanager1::{hyper_rustls, hyper_util, yup_oauth2, SecretManager};
 use std::path::Path;
+use std::sync::Arc;
 
 pub async fn get_gcp_secret(
     project_path: &Path,
@@ -28,8 +29,12 @@ pub async fn get_gcp_secret(
             message: format!("Failed to create authenticator: {}", e),
         })?;
 
+    // hyper-rustls 0.27.11 deprecates `with_native_roots` because it selects the
+    // process CryptoProvider implicitly. Keep the OS trust roots and the provider
+    // already installed for this process (ring at rrelayer startup, unless the
+    // host installed one first).
     let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
+        .with_provider_and_native_roots(gcp_tls_provider())
         .map_err(|e| WalletError::ConfigurationError {
             message: format!("Failed to create HTTPS connector: {}", e),
         })?
@@ -69,4 +74,19 @@ pub async fn get_gcp_secret(
     )?;
 
     Ok(key_value.to_string())
+}
+
+/// The rustls provider the GCP HTTPS client should use.
+///
+/// Prefer the process default so an embedder that installed a provider keeps it.
+/// If none is installed yet, use the same ring provider rrelayer installs at
+/// startup. rustls 0.23.48 deprecates ring's `default_provider`; it stays until
+/// the TLS backend moves.
+fn gcp_tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return Arc::clone(provider);
+    }
+
+    #[allow(deprecated)]
+    Arc::new(rustls::crypto::ring::default_provider())
 }
