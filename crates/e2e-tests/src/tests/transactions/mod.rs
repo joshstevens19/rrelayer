@@ -1,5 +1,6 @@
 mod batch;
 mod cancel;
+mod competition;
 mod concurrent;
 mod count;
 mod gas_bumping;
@@ -55,6 +56,21 @@ impl TestModule for TransactionTests {
             TestDefinition::new("transaction_cancel", "Transaction cancel operation", |runner| {
                 Box::pin(runner.transaction_cancel())
             }),
+            TestDefinition::new(
+                "transaction_compete_behind_head",
+                "Replace and cancel of transactions behind the inmempool head",
+                |runner| Box::pin(runner.transaction_compete_behind_head()),
+            ),
+            TestDefinition::new(
+                "transaction_original_wins_competition",
+                "An original mined before its replacement or cancel is MINED",
+                |runner| Box::pin(runner.transaction_original_wins_competition()),
+            ),
+            TestDefinition::new(
+                "transaction_failed_replacement_settles_original",
+                "A replacement that reverts on chain settles its original",
+                |runner| Box::pin(runner.transaction_failed_replacement_settles_original()),
+            ),
             TestDefinition::new("transaction_batch", "Batch transaction processing", |runner| {
                 Box::pin(runner.transaction_batch())
             }),

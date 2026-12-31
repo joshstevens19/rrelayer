@@ -1777,6 +1777,28 @@ impl TransactionsQueues {
         }
     }
 
+    /// The original of a cancel or replace with its receipt, when the chain carries it
+    /// instead of its `competitor`. They hold the same nonce, and a block can include
+    /// the original although the competitor was already broadcast.
+    async fn original_mined_instead(
+        &mut self,
+        transactions_queue: &TransactionsQueue,
+        competitor: &Transaction,
+    ) -> Option<(Transaction, AnyTransactionReceipt)> {
+        let original = transactions_queue.get_competed_original(&competitor.id).await?;
+
+        // The only extra read of a tick while neither of them is mined.
+        let mined_nonce = transactions_queue.get_mined_nonce().await.ok()?;
+        if mined_nonce.into_inner() <= original.nonce.into_inner() {
+            return None;
+        }
+
+        match self.decide_nonce_conflict(transactions_queue, &original).await {
+            NonceConflictAction::Follow(_, receipt) => Some((original, *receipt)),
+            _ => None,
+        }
+    }
+
     /// Marks a reorg re-send still in the pending queue dropped: another
     /// transaction used its nonce, so the payload did not execute at it and is
     /// never moved to a fresh one.
@@ -2216,7 +2238,17 @@ impl TransactionsQueues {
                     ProcessInmempoolTransactionError::RelayerTransactionsQueueNotFound(*relayer_id)
                 })?;
                 if let Some(known_transaction_hash) = transaction.known_transaction_hash {
-                    match transactions_queue.get_receipt(&known_transaction_hash).await {
+                    let mut receipt = transactions_queue.get_receipt(&known_transaction_hash).await;
+                    if matches!(receipt, Ok(None)) {
+                        if let Some((original, original_receipt)) =
+                            self.original_mined_instead(&transactions_queue, &transaction).await
+                        {
+                            transaction = original;
+                            receipt = Ok(Some(original_receipt));
+                        }
+                    }
+
+                    match receipt {
                         Ok(Some(receipt)) => {
                             let competition_result = transactions_queue
                                 .move_inmempool_to_mining(&transaction.id, &receipt)
@@ -2232,16 +2264,6 @@ impl TransactionsQueues {
                                         &competition_result.winner.id,
                                     )
                                     .await;
-
-                                    // Save the loser transaction to database if there was competition
-                                    if let Some(loser) = &competition_result.loser {
-                                        self.db
-                                            .transaction_update(loser)
-                                            .await.map_err(|e| ProcessInmempoolTransactionError::CouldNotUpdateTransactionStatusInTheDatabase(*relayer_id, relayer_address, loser.clone(), loser.status, e))?;
-                                        self.invalidate_transaction_cache(&loser.id).await;
-
-                                        info!("Updated loser transaction {} with status {:?} in database", loser.id, loser.status);
-                                    }
 
                                     if let Some(webhook_manager) = &self.webhook_manager {
                                         let webhook_manager = webhook_manager.clone();
@@ -2324,6 +2346,19 @@ impl TransactionsQueues {
                                     }
                                 }
                                 _ => {}
+                            }
+
+                            // Save the loser transaction to database if there was competition
+                            if let Some(loser) = &competition_result.loser {
+                                self.db
+                                    .transaction_update(loser)
+                                    .await.map_err(|e| ProcessInmempoolTransactionError::CouldNotUpdateTransactionStatusInTheDatabase(*relayer_id, relayer_address, loser.clone(), loser.status, e))?;
+                                self.invalidate_transaction_cache(&loser.id).await;
+
+                                info!(
+                                    "Updated loser transaction {} with status {:?} in database",
+                                    loser.id, loser.status
+                                );
                             }
 
                             Ok(ProcessResult::<ProcessInmempoolStatus>::success())
@@ -2547,7 +2582,22 @@ impl TransactionsQueues {
                                                             self.relayer_block_times_ms.get(relayer_id),
                                                         ));
                                                     }
-                                                    NonceConflictAction::Reassign => {}
+                                                    NonceConflictAction::Reassign => {
+                                                        // The original of a cancel or replace holds the same
+                                                        // nonce. Until it is ruled out too, wait for the next
+                                                        // tick to settle the race.
+                                                        if let Some(original) = transactions_queue.get_competed_original(&transaction.id).await {
+                                                            if matches!(
+                                                                self.decide_nonce_conflict(&transactions_queue, &original).await,
+                                                                NonceConflictAction::Follow(..) | NonceConflictAction::Retry
+                                                            ) {
+                                                                return Ok(ProcessResult::<ProcessInmempoolStatus>::other(
+                                                                    ProcessInmempoolStatus::StillInmempool,
+                                                                    Some(&100),
+                                                                ));
+                                                            }
+                                                        }
+                                                    }
                                                 }
 
                                                 if let Err(sync_error) = self.recover_nonce_synchronization(relayer_id, &mut transactions_queue).await {
