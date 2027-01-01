@@ -231,7 +231,7 @@ impl TestRunner {
 
     /// Polls until the transaction reaches `wanted`, mining a block between polls
     /// when `mine` is set.
-    async fn wait_for_status(
+    pub(super) async fn wait_for_status(
         &self,
         transaction_id: &TransactionId,
         wanted: TransactionStatus,
@@ -329,13 +329,17 @@ impl TestRunner {
         Ok(())
     }
 
-    async fn anvil_set_code(&self, address: &EvmAddress, code: &str) -> anyhow::Result<()> {
+    pub(super) async fn anvil_set_code(
+        &self,
+        address: &EvmAddress,
+        code: &str,
+    ) -> anyhow::Result<()> {
         self.anvil_request("anvil_setCode", serde_json::json!([address.into_address(), code]))
             .await?;
         Ok(())
     }
 
-    async fn anvil_mined_nonce(&self, address: &EvmAddress) -> anyhow::Result<u64> {
+    pub(super) async fn anvil_mined_nonce(&self, address: &EvmAddress) -> anyhow::Result<u64> {
         let nonce = self
             .anvil_request(
                 "eth_getTransactionCount",

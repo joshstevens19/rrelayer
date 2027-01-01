@@ -50,6 +50,12 @@
 
 - fix: prevent docker cache export failures from blocking arm64 image publishing
 
+- fix: a broadcast transaction can be cancelled or replaced while it waits behind another one of its relayer - the cancel or replacement was sent, but the request failed with "No transaction found in queue" and the original could be sent again at a fresh nonce
+
+- fix: when the original of a cancel or replacement is the one mined it becomes `MINED` and the other one `DROPPED`, instead of `CANCELLED` or `REPLACED` with the replacement sent again at a fresh nonce
+
+- fix: the original of a replacement that reverts on chain becomes `REPLACED` instead of staying `INMEMPOOL`
+
 ---
 
 ### Breaking changes

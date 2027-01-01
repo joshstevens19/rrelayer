@@ -140,8 +140,7 @@ fn bump_max_priority_fee_by_at_least_one(max_priority_fee: MaxPriorityFee) -> Ma
 pub enum InflightNonceHolder {
     /// Held by a queued transaction whose nonce is reserved but not broadcast yet.
     Pending(Transaction),
-    /// Held by the head of the inmempool queue - the only broadcast transaction a
-    /// same-nonce competitor can be attached to.
+    /// Held by the head of the inmempool queue - the next nonce to resolve.
     InmempoolHead(Transaction),
     /// Held by a broadcast transaction queued behind the inmempool head; the head
     /// nonce has to resolve first.
@@ -650,15 +649,17 @@ impl TransactionsQueue {
     ) -> Result<(), TransactionQueueSendTransactionError> {
         let mut transactions = self.inmempool_transactions.lock().await;
 
-        if let Some(comp_tx) = transactions.front_mut() {
-            if comp_tx.original.id == *original_transaction_id {
-                comp_tx.add_competitor(competitor_transaction, competition_type);
-                info!(
-                    "Added competitor to inmempool transaction {} for relayer {}",
-                    original_transaction_id, self.relayer.name
-                );
-                return Ok(());
-            }
+        // Not only the head: the competitor is already broadcast, so the queue has to
+        // follow it wherever its original waits.
+        if let Some(comp_tx) =
+            transactions.iter_mut().find(|comp_tx| comp_tx.original.id == *original_transaction_id)
+        {
+            comp_tx.add_competitor(competitor_transaction, competition_type);
+            info!(
+                "Added competitor to inmempool transaction {} for relayer {}",
+                original_transaction_id, self.relayer.name
+            );
+            return Ok(());
         }
 
         Err(TransactionQueueSendTransactionError::NoTransactionInQueue)
@@ -668,6 +669,23 @@ impl TransactionsQueue {
         let transactions = self.inmempool_transactions.lock().await;
 
         transactions.front().map(|comp_tx| comp_tx.get_active_transaction().clone())
+    }
+
+    /// The original that `competitor_id` was sent to cancel or replace, when both are
+    /// the head of the inmempool queue.
+    pub async fn get_competed_original(
+        &self,
+        competitor_id: &TransactionId,
+    ) -> Option<Transaction> {
+        let transactions = self.inmempool_transactions.lock().await;
+        let comp_tx = transactions.front()?;
+
+        match &comp_tx.competitive {
+            Some((competitor, _)) if competitor.id == *competitor_id => {
+                Some(comp_tx.original.clone())
+            }
+            _ => None,
+        }
     }
 
     pub async fn get_inmempool_transaction_count(&self) -> usize {
@@ -856,13 +874,20 @@ impl TransactionsQueue {
 
                     let winner = Transaction {
                         status: winner_status,
+                        // Any broadcast of the original can be the one that beat a competitor
+                        known_transaction_hash: Some(TransactionHash::new(
+                            receipt.transaction_hash,
+                        )),
                         mined_at: Some(Utc::now()),
                         mined_at_block_number: receipt.block_number.map(BlockNumber::new),
                         cancelled_by_transaction_id: None,
                         ..comp_tx.original
                     };
+                    let loser = comp_tx
+                        .competitive
+                        .map(|(tx, _)| Transaction { status: loser_status, ..tx });
 
-                    (winner, comp_tx.competitive.map(|(tx, _)| tx), loser_status)
+                    (winner, loser, loser_status)
                 } else if let Some((competitor, comp_type)) = comp_tx.competitive {
                     let (loser_status, loser_transaction) = match comp_type {
                         CompetitionType::Cancel => {

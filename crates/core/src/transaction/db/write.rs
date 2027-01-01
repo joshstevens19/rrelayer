@@ -426,6 +426,7 @@ impl PostgresClient {
                     sent_max_fee_per_gas = $14,
                     sent_max_priority_fee_per_gas = $15,
                     external_id = $16,
+                    cancelled_by_transaction_id = $17,
                     mined_at = NOW()
                 WHERE id = $1;
             ",
@@ -446,6 +447,7 @@ impl PostgresClient {
                     &transaction.sent_with_max_fee_per_gas,
                     &transaction.sent_with_max_priority_fee_per_gas,
                     &transaction.external_id,
+                    &transaction.cancelled_by_transaction_id,
                 ],
             )
             .await?;
